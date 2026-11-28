@@ -207,33 +207,33 @@ const ok = async (name, fn) => { try { await fn(); passed++; console.log("  ✓"
   const inDays = (n) => new Date(Date.now() + 3 * 3_600_000 + n * 86_400_000).toISOString().slice(0, 10);
   await ok("sweep: an overdue plan is paid at the next sweep (caught up), not a month later", async () => {
     await world({ invoiceTotal: 20000, due: inDays(-3) }); await payAndConfirm(5000);
-    await index.lmm_dailySweep.run({}); assert.strictEqual(transfers.length, 1); assert.strictEqual(transfers[0].amount, KES(5000 - 90));
+    await index.jobLmmDailySweep.run({}); assert.strictEqual(transfers.length, 1); assert.strictEqual(transfers[0].amount, KES(5000 - 90));
   });
   await ok("sweep: a plan whose due date has not come is NOT paid (the 5th no longer decides it)", async () => {
     await world({ invoiceTotal: 20000, due: inDays(20) }); await payAndConfirm(5000);
-    await index.lmm_dailySweep.run({}); assert.strictEqual(transfers.length, 0);
+    await index.jobLmmDailySweep.run({}); assert.strictEqual(transfers.length, 0);
     assert.strictEqual((await plan.lmm_getPlan.run({ data: { agentId: "A1", tenantId: "1" } })).plan.settlesOn, inDays(20));
   });
   await ok("sweep: due today -> paid today; under KES 300 the tenant bears the fee", async () => {
     await world({ wallet: true, invoiceTotal: 300, due: today() }); await payAndConfirm(200);
-    await index.lmm_dailySweep.run({}); assert.strictEqual(transfers.length, 1); assert.strictEqual(transfers[0].amount, KES(170));
+    await index.jobLmmDailySweep.run({}); assert.strictEqual(transfers.length, 1); assert.strictEqual(transfers[0].amount, KES(170));
   });
   await ok("sweep: FIVE DAYS BEFORE the due date a tenant under KES 300 is told the fee and what reaches rent - once", async () => {
     await world({ wallet: true, invoiceTotal: 300, due: inDays(5) }); await payAndConfirm(40);
-    await index.lmm_dailySweep.run({}); await index.lmm_dailySweep.run({});
+    await index.jobLmmDailySweep.run({}); await index.jobLmmDailySweep.run({});
     const w = tenantSms().filter((m) => /fee comes off/.test(m)); assert.strictEqual(w.length, 1, tenantSms().join(" | "));
     assert.match(w[0], /^Dear John, you paid KES 40 on Lipa Mdogo Mdogo\. On \d{1,2} \w{3} a KES 30 fee comes off: KES 10 reaches rent\. Pay KES 300\+ to avoid it\.$/);
     assert.strictEqual(transfers.length, 0, "not paid before the due date");
   });
   await ok("sweep: no warning 6+ days out, none at KES 300+, and 'too small' is a different message", async () => {
-    await world({ wallet: true, invoiceTotal: 400, due: inDays(6) }); await payAndConfirm(40); await index.lmm_dailySweep.run({}); assert.ok(!tenantSms().some((m) => /fee comes off/.test(m)));
-    await world({ wallet: true, invoiceTotal: 1000, due: inDays(5) }); await payAndConfirm(300); await index.lmm_dailySweep.run({}); assert.ok(!tenantSms().some((m) => /fee comes off|minimum/.test(m)));
-    await world({ wallet: true, invoiceTotal: 300, due: inDays(4) }); await payAndConfirm(30); await index.lmm_dailySweep.run({});
+    await world({ wallet: true, invoiceTotal: 400, due: inDays(6) }); await payAndConfirm(40); await index.jobLmmDailySweep.run({}); assert.ok(!tenantSms().some((m) => /fee comes off/.test(m)));
+    await world({ wallet: true, invoiceTotal: 1000, due: inDays(5) }); await payAndConfirm(300); await index.jobLmmDailySweep.run({}); assert.ok(!tenantSms().some((m) => /fee comes off|minimum/.test(m)));
+    await world({ wallet: true, invoiceTotal: 300, due: inDays(4) }); await payAndConfirm(30); await index.jobLmmDailySweep.run({});
     assert.ok(tenantSms().some((m) => /^Dear John, KES 30 is below the KES 40 minimum, so nothing can be sent to your landlord on/.test(m)), tenantSms().join(" | "));
   });
   await ok("sweep: due today but below the least that can be sent -> nothing sent, the tenant is told once, the money stays", async () => {
     await world({ wallet: true, invoiceTotal: 300, due: today() }); await payAndConfirm(30);
-    await index.lmm_dailySweep.run({}); await index.lmm_dailySweep.run({});
+    await index.jobLmmDailySweep.run({}); await index.jobLmmDailySweep.run({});
     assert.strictEqual(transfers.length, 0); assert.strictEqual(db.read("lmm_plans/A1_1").creditedMinor, KES(30));
     assert.strictEqual(tenantSms().filter((m) => /was not sent/.test(m)).length, 1, tenantSms().join(" | "));
   });

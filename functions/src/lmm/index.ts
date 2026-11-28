@@ -1,7 +1,8 @@
 // Lipa Mos Mos: pay rent a little at a time. Money waits in Samuhia's Paystack balance, then the landlord is paid by transfer.
 import * as admin from "firebase-admin";
 import { onCall, HttpsError, CallableRequest } from "firebase-functions/v2/https";
-import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { JOB_QUEUE } from "../scheduler/jobOptions";
 import { PAYSTACK_SECRET_KEY } from "../desk/paystack";
 
 import { toMsisdn } from "../phone/safaricom";
@@ -56,8 +57,8 @@ export const lmm_recipientStatus = onCall({ region: "africa-south1", cors: true,
 const eat = (now: number) => new Date(now + 3 * 3_600_000);
 
 /** 10:00 Nairobi daily: resume anything half-done, pay out plans whose due date has come, warn and remind tenants, expire dead charges. */
-export const lmm_dailySweep = onSchedule(
-  { schedule: "0 10 * * *", timeZone: "Africa/Nairobi", region: "us-central1", timeoutSeconds: 540, memory: "512MiB", secrets: BUNDLE_SECRETS },
+export const jobLmmDailySweep = onTaskDispatched(
+  { ...JOB_QUEUE, timeoutSeconds: 540, memory: "512MiB", secrets: BUNDLE_SECRETS },
   async () => {
     const s = lmmSecrets(); const now = Date.now();
     try {

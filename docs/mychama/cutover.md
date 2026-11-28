@@ -7,7 +7,7 @@ Applies after patches P0, A, B, C are merged. **PAY/plot project** = the PAY Fir
 MyChama gets its own Paystack account. Every MyChama charge (Chama app, CYBER WhatsApp bot, PAY portal) must use the **new**
 key and a **new-account split code**; Paystack sends the new account's events to the **new webhook** `mychamaPaystackCallback`
 (PAY project). The old account keeps working for old in-flight references through the legacy `paystackCallback` and the legacy
-`reconcileMyChamaIntents` sweep until they are deleted (§9). Nothing in rent/PMS code changes.
+`jobReconcileMyChamaIntents` sweep until they are deleted (§9). Nothing in rent/PMS code changes.
 
 ## 1. Facts that shape the order (verified in the repos)
 | Fact | Consequence |
@@ -17,7 +17,7 @@ key and a **new-account split code**; Paystack sends the new account's events to
 | Chama's STK charge sent `splitCode` only in `metadata`, not as `split_code` (CYBER always sent it) | `track-B-chama.patch` sends `split_code`. **Without it nothing is routed to the chama subaccount** |
 | Chama's plan-billing sends `metadata.toPlan`; the legacy webhook read `metadata.plan` | Paid plan upgrades were silently dropped. Fixed in the shared handler (applies to the legacy webhook too, the moment PAY functions deploy) |
 | Legacy webhook binds no HostPinnacle secrets | Confirmation SMS has probably been failing. `mychamaPaystackCallback` binds `...MYCHAMA_HP_SECRETS` |
-| `reconcileMyChamaIntents` (legacy) verifies with the OLD key | After the switch it gets 404 for new references and expires them after 1 h. `reconcileMyChamaIntentsV2` + the cutover timestamp cover the new ones (§5) |
+| `jobReconcileMyChamaIntents` (legacy) verifies with the OLD key | After the switch it gets 404 for new references and expires them after 1 h. `jobReconcileMyChamaIntentsV2` + the cutover timestamp cover the new ones (§5) |
 
 ## 2. Prerequisites (before the maintenance window)
 1. New Paystack account is KYC-complete for **Kenya mobile money (M-Pesa + Airtel)** and live keys exist.
@@ -41,7 +41,7 @@ replayed webhook (Paystack dashboard → resend) changes nothing. Only then repe
    - `[mychama1]` `MYCHAMA_ID_PEPPER`. **Do not touch `MYCHAMA_PAYSTACK_SECRET_KEY` in mychama1 yet** — it still holds the OLD key and any
      Chama redeploy would pick up a new version. Freeze Chama deploys from now until §6.
 2. **Deploy PAY functions + hosting** `[plot]`. Safe at this point: `mychamaPayInitiate` refuses every chama (no `settlementSplitKeyVersion: 2` yet),
-   `reconcileMyChamaIntentsV2` idles (no cutover doc), `mychamaPaystackCallback` only answers events signed with the new key.
+   `jobReconcileMyChamaIntentsV2` idles (no cutover doc), `mychamaPaystackCallback` only answers events signed with the new key.
    Merge `firestore.rules.fragment` into the plot rules first (P0 §11).
 3. **Register the webhook** in the **new** Paystack dashboard → Settings → API Keys & Webhooks → webhook URL
    `https://africa-south1-{{PLOT_PROJECT}}.cloudfunctions.net/mychamaPaystackCallback` (test URL field for test mode, live URL for live).
@@ -59,7 +59,7 @@ replayed webhook (Paystack dashboard → resend) changes nothing. Only then repe
    Notify those chairs. PAY and Chama both refuse (`online_collection_disabled`) for them meanwhile.
 
 ## 5. The two sweeps never fight
-`reconcileMyChamaIntentsV2` only acts on intents with `createdAt ≥ cutoverAt`, where `cutoverAt` lives in the **plot** project at
+`jobReconcileMyChamaIntentsV2` only acts on intents with `createdAt ≥ cutoverAt`, where `cutoverAt` lives in the **plot** project at
 `mychamaConfig/cutover` (`{ cutoverAt: <epoch ms> }`). Missing doc ⇒ V2 does nothing. Intents with `applyBlockedAt` (a permanent amount/currency
 mismatch awaiting a human) are skipped by V2. The legacy sweep cannot be edited, so after the switch it still scans new intents, gets 404
 from the old account and may mark a never-confirmed intent `expired` after 1 h — the same outcome V2 would reach; a genuine payment is applied by the webhook or
@@ -83,7 +83,7 @@ handled by the **old webhook** (still registered) + legacy sweep. Both webhooks 
 - [ ] Cancel an STK → intent `failed` (via `charge.failed`).
 - [ ] Resend the success event from the Paystack dashboard → nothing changes (idempotent).
 - [ ] Plan upgrade (MCP) and SMS top-up (MCS) each apply once.
-- [ ] Logs: `reconcileMyChamaIntentsV2` runs every 10 minutes; no `NOT applied` lines except expected tests.
+- [ ] Logs: `jobReconcileMyChamaIntentsV2` runs every 10 minutes; no `NOT applied` lines except expected tests.
 
 ## 8. Rollback
 Before step 6.4 nothing customer-facing changed except the key; after it:
@@ -97,7 +97,7 @@ Before step 6.4 nothing customer-facing changed except the key; after it:
 Do this once: (a) no `paymentIntents` with `status:"pending"` and `createdAt < cutoverAt` remain in any chama, and (b) the old Paystack account has shown no
 MyChama (`MC*-`) webhook traffic for ≥ 72 h. Both in `functions/src/index.ts`:
 1. **The legacy MyChama branches of `paystackCallback`** (≈ lines 2073–2086): the `else if (chargeType === 'mychama_payment' || reference.startsWith('MCW-') || reference.startsWith('MCA-'))` branch and the MCS/MCP/MCX/MCR branches below it (all the `handleMyChama*` calls), the MyChama classification line in the reference→type helper (≈ line 563), and the MyChama prefix branch of the `charge.failed` handling (≈ line 2179, the `MCW-/MCA-/MCS-/MCP-/MCX-/MCR-` condition).
-2. **The legacy `reconcileMyChamaIntents` sweep** (≈ lines 583–640, the whole `onSchedule` export) — verify it with the old key and is superseded by `reconcileMyChamaIntentsV2`.
+2. **The legacy `jobReconcileMyChamaIntents` sweep** (≈ lines 583–640, the whole `onSchedule` export) — verify it with the old key and is superseded by `jobReconcileMyChamaIntentsV2`.
 3. Now-unused imports at the top (≈ lines 41–49: `mychamaDb`, `MYCHAMA_HP_SECRETS`, the five `handleMyChama*`) — keep any still used elsewhere.
 4. Optional: drop the `createdAt >= cutoverAt` guard from `webhook/reconcile.ts` and delete `mychamaConfig/cutover`.
 5. Close the old account's MyChama webhook entry; remove `legacySettlementSplitCode` fields after the old account's subaccounts are archived.

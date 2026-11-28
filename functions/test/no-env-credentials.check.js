@@ -13,7 +13,7 @@ for (const name of ["setupAccount", "paystackCallback"]) {
   const m = idx.match(new RegExp(`export const ${name} = on\\w+\\(\\{[\\s\\S]*?secrets:\\s*\\[?([^\\],}]*)`));
   if (!m || !/(HP|BUNDLE)_SECRETS/.test(m[1])) fail(`${name} does not bind HP_SECRETS / BUNDLE_SECRETS`);
 }
-for (const [file, names] of [["lmm/index.ts", ["lmm_setupRecipient", "lmm_dailySweep"]], ["lmm/plan.ts", ["lmm_start", "lmm_pay"]]]) {
+for (const [file, names] of [["lmm/index.ts", ["lmm_setupRecipient", "jobLmmDailySweep"]], ["lmm/plan.ts", ["lmm_start", "lmm_pay"]]]) {
   const t = fs.readFileSync(path.join(root, file), "utf8");
   for (const n of names) { const m = t.match(new RegExp(`export const ${n} = on\\w+\\([\\s\\S]*?secrets:\\s*\\[?([^\\],}]*)`)); if (!m || !/(HP|BUNDLE)_SECRETS/.test(m[1])) fail(`${n} does not bind HP_SECRETS / BUNDLE_SECRETS`); }
 }

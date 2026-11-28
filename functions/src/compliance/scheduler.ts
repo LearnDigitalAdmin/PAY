@@ -9,7 +9,8 @@
 //      that is over 7 days old before the 15th is held back until the 15th in case the landlord syncs in the meantime.
 // The work list (complianceAuto) holds only landlords still waiting, so a daily run does not rescan every user.
 import * as admin from "firebase-admin";
-import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { JOB_QUEUE } from "../scheduler/jobOptions";
 import { BUNDLE_SECRETS } from "../secretsBundle";
 import { randomHex } from "../landlordWatch/keys";
 import { sendHpSms } from "../hpSms";
@@ -169,8 +170,8 @@ async function processLandlord(
 }
 
 /** Every 6 hours is cheap: it only touches landlords still waiting and stops on its own after the 20th. */
-export const crScheduler = onSchedule(
-  { schedule: "every 6 hours", timeZone: "Africa/Nairobi", region: "us-central1", secrets: BUNDLE_SECRETS, memory: "2GiB", timeoutSeconds: 540, maxInstances: 1 },
+export const jobCrScheduler = onTaskDispatched(
+  { ...JOB_QUEUE, secrets: BUNDLE_SECRETS, memory: "2GiB", timeoutSeconds: 540, maxInstances: 1 },
   async () => {
     const deps = defaultDeps();
     const r = await runScheduler(deps, () => { const x = createPdfRenderer(); return { render: x.render.bind(x), close: () => x.close() }; });

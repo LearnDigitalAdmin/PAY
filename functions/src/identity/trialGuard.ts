@@ -6,12 +6,13 @@
  *                               repeat sign-up is sent back to the existing account instead of starting a new trial.
  *  - trialAlreadyClaimed()      / recordTrialClaims()   a ledger (trial_claims/*) that outlives the account, so deleting an
  *                               account and signing up again does not earn a second trial.
- *  - reconcileIdentityDuplicates  scheduled, once a day. Finds accounts that share an ID or phone (legacy data, agent-created
+ *  - jobReconcileIdentityDuplicates  scheduled (via schedulerHub), once a day. Finds accounts that share an ID or phone (legacy data, agent-created
  *                               accounts, anything that slipped through), keeps the oldest / paying one as the primary, links
  *                               the others to it (duplicateOf), and ends the extra trials. It never deletes or merges data.
  */
 import * as admin from "firebase-admin";
-import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { JOB_QUEUE } from "../scheduler/jobOptions";
 import { nationalDigits, phoneStorageVariants } from "../phone/safaricom";
 
 /** "12 345-678" / "0012345678" / "a1234567" -> "12345678" | "A1234567". Leading zeros are not significant in a National ID. */
@@ -166,11 +167,9 @@ export async function reconcileDuplicates(db: admin.firestore.Firestore, signupB
   return { scanned: slim.length, groups: groupCount, trialsEnded, linked };
 }
 
-/** Once a day, 03:30 Nairobi. */
-export const reconcileIdentityDuplicates = onSchedule({
-  schedule: "30 3 * * *",
-  timeZone: "Africa/Nairobi",
-  region: "us-central1",
+/** Once a day, 03:30 Nairobi (when: scheduler/registry.ts, triggered by schedulerHub). */
+export const jobReconcileIdentityDuplicates = onTaskDispatched({
+  ...JOB_QUEUE,
   memory: "512MiB",
   timeoutSeconds: 540,
 }, async () => {

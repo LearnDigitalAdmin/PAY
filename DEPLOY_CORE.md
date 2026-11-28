@@ -27,9 +27,9 @@ No Firestore rules change is needed: the rules end with "every other path is den
 
 ## 4. Functions (from the PAY repo root; batches of 3 with retries, exactly like the existing script)
 ```bash
-cd PAY && bash deploy-batches.sh lmmx_desk_checkRecipient lmmx_desk_createTenant lmmx_desk_setupStatus lmmx_desk_confirmSetup lmmx_desk_resendOtp lmmx_desk_listTenants lmmx_desk_getTenant lmmx_desk_requestChange lmmx_desk_confirmChange lmmx_desk_cancelChange lmmx_desk_earnings lmmx_desk_preview lmmx_desk_pipeline lmmx_top_reviewQueue lmmx_top_reviewDecision lmmx_top_freeze lmmx_top_unfreeze lmmx_top_reassign lmmx_top_reveal lmmx_top_updateTenant lmmx_top_auditList lmmx_top_auditVerify lmmx_top_leadsList lmmx_top_leadGet lmmx_top_leadUpdate lmmx_top_stats lmmx_tenant_link lmmx_tenant_summary lmmx_tenant_history lmmx_tenant_quote lmmx_tenant_pay lmmx_tenant_setDueDay lmmx_tenant_setPlan lmmx_tenant_confirmSetup lmmx_tenant_confirmChange lmmx_tenant_cancelChange lmmx_bot_lookup lmmx_bot_quote lmmx_bot_pay lmmx_bot_joinInfo lmmx_bot_confirmCode lmmx_dailySweep lmmx_settlementWorker lmmx_reconcileDaily lmmx_auditAnchor lmm_dailySweep paystackCallback
+cd PAY && bash deploy-batches.sh lmmx_desk_checkRecipient lmmx_desk_createTenant lmmx_desk_setupStatus lmmx_desk_confirmSetup lmmx_desk_resendOtp lmmx_desk_listTenants lmmx_desk_getTenant lmmx_desk_requestChange lmmx_desk_confirmChange lmmx_desk_cancelChange lmmx_desk_earnings lmmx_desk_preview lmmx_desk_pipeline lmmx_top_reviewQueue lmmx_top_reviewDecision lmmx_top_freeze lmmx_top_unfreeze lmmx_top_reassign lmmx_top_reveal lmmx_top_updateTenant lmmx_top_auditList lmmx_top_auditVerify lmmx_top_leadsList lmmx_top_leadGet lmmx_top_leadUpdate lmmx_top_stats lmmx_tenant_link lmmx_tenant_summary lmmx_tenant_history lmmx_tenant_quote lmmx_tenant_pay lmmx_tenant_setDueDay lmmx_tenant_setPlan lmmx_tenant_confirmSetup lmmx_tenant_confirmChange lmmx_tenant_cancelChange lmmx_bot_lookup lmmx_bot_quote lmmx_bot_pay lmmx_bot_joinInfo lmmx_bot_confirmCode jobLmmxDailySweep jobLmmxSettlementWorker jobLmmxReconcileDaily jobLmmxAuditAnchor jobLmmDailySweep paystackCallback
 ```
-That is the 41 callables, 4 schedulers, `paystackCallback` (the Paystack webhook, now also routes `LMX_` charges and `lmx-` transfers) and `lmm_dailySweep` (its SMS text is rebranded). Preview first with `DRY_RUN=1 SKIP_BUILD=1 bash deploy-batches.sh <same names>`.
+That is the 41 callables, 4 job functions (run by `schedulerHub`, see docs/scheduler/HUB.md), `paystackCallback` (the Paystack webhook, now also routes `LMX_` charges and `lmx-` transfers) and `jobLmmDailySweep` (its SMS text is rebranded). Preview first with `DRY_RUN=1 SKIP_BUILD=1 bash deploy-batches.sh <same names>`.
 
 ## 5. Seed the switch (feature stays OFF)
 ```bash
@@ -53,8 +53,8 @@ Then, as COG-0000: register a test tenant with your own phone and a landlord acc
 ## 8. Operations
 - Pause every standalone payout at once: `node scripts/lmmx-seed.js --pause` (`--resume` undoes it). Switch the feature off for new activity: `--disable` (money already credited still pays out).
 - Freeze one tenant, landlord account or desk: top-desk screen (`lmmx_top_freeze`), reason required, audited.
-- Nightly `lmmx_reconcileDaily` checks every live cycle adds up and Paystack holds at least what is owed; a mismatch pauses payouts and texts the ops number.
-- The audit trail is hash-chained: `lmmx_top_auditVerify` recomputes it; `lmmx_auditAnchor` records the head every night.
+- Nightly `jobLmmxReconcileDaily` checks every live cycle adds up and Paystack holds at least what is owed; a mismatch pauses payouts and texts the ops number.
+- The audit trail is hash-chained: `lmmx_top_auditVerify` recomputes it; `jobLmmxAuditAnchor` records the head every night.
 
 ## 9. What changed in existing files
 - `functions/src/index.ts`: exports `./lmmx`; the Paystack webhook routes `LMX_` charges (`handleLmmxCharge`), failed `LMX_` charges, and `lmx-` transfer events (`handleLmmxTransfer`); bad-signature alert also covers the new prefixes.

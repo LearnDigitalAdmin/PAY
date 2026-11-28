@@ -9,7 +9,7 @@ Only 3 functions are new, plus 2 existing login functions that gained a Perks va
 | `hpSmsWebhook` | new | HostPinnacle delivery reports (shared by all products) |
 | `sendLoginOtp`, `verifyLoginOtp` | updated | add `product: "perks"`: Perks wording, the shared `HP_SMS_*` sender, any Kenyan network (payments behaviour unchanged) |
 
-Optional, only to start delivery-tracking their SMS (they keep working unchanged if not redeployed): `mychamaLinkRequestCode`, `lmm_dailySweep`, `lmmx_dailySweep`, `lwBotApi`, `crScheduler`. Payment/reconcile callbacks that also send SMS (`paystackCallback`, `chargeSmsTopUp`, `reconcileMyChamaIntents`, `mychamaPaystackCallback`, `reconcileMyChamaIntentsV2`) are not included by the script; redeploy them by name later if wanted.
+Optional, only to start delivery-tracking their SMS (they keep working unchanged if not redeployed): `mychamaLinkRequestCode`, `jobLmmDailySweep`, `jobLmmxDailySweep`, `lwBotApi`, `jobCrScheduler`. Payment/reconcile callbacks that also send SMS (`paystackCallback`, `chargeSmsTopUp`, `jobReconcileMyChamaIntents`, `mychamaPaystackCallback`, `jobReconcileMyChamaIntentsV2`) are not included by the script; redeploy them by name later if wanted.
 
 ## Steps (in this order)
 ```bash

@@ -7,7 +7,9 @@ import { onRequest } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
 import axios from "axios";
 import * as crypto from "crypto";
-import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { JOB_QUEUE } from "./scheduler/jobOptions";
+export { schedulerHub } from "./scheduler";
 import { onDocumentCreated } from "firebase-functions/v2/firestore";
 
 
@@ -45,7 +47,7 @@ import { firstName } from "./lmm/dear";
 import { createSealedRecipient } from "./lmm/recipient";
 import { LMM_SEAL_KEY } from "./lmm/seal";
 import { sendHpSms } from "./hpSms";
-export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, lmm_dailySweep } from "./lmm";
+export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, jobLmmDailySweep } from "./lmm";
 export * from "./lmmx";
 import { getDeskConfig } from "./desk/config";
 import { conveniencePctForTier } from "./desk/rentFees";
@@ -60,7 +62,7 @@ export {
 } from "./landlordWatch";
 import { settleTranscriptPayment, failTranscriptPayment } from "./landlordWatch/payments";
 // Compliance reports (MRI working paper, annual rental income summary): KES 200 or one free per property per month on Business+.
-export { crQuote, crOrder, crCheckout, crStatus, crList, crServerApi, crScheduler } from "./compliance";
+export { crQuote, crOrder, crCheckout, crStatus, crList, crServerApi, jobCrScheduler } from "./compliance";
 // PMS agent accounts: the account holder's own plan + SMS payments (read-only callable).
 export { pmsAccountingBilling } from "./pmsAccounting";
 import { settleReportPayment, failReportPayment } from "./compliance/payments";
@@ -68,7 +70,7 @@ import { planDeskSmsCharge, recordSmsPurchaseEvent, releaseSmsReservationFor, re
 import { landlordRentSms, tenantRentSms, settlementDate } from "./desk/rentSettlement";
 import { checkSafaricomPhone, toMsisdn } from "./phone/safaricom";
 import { findExistingAccount, trialAlreadyClaimed, recordTrialClaims } from "./identity/trialGuard";
-export { reconcileIdentityDuplicates } from "./identity/trialGuard";
+export { jobReconcileIdentityDuplicates } from "./identity/trialGuard";
 import { recordRentPaymentEvent, recordSubscriptionEvent, recordRefundEvent, type MyChamaChargeFacts } from "./desk/hooks";
 import { mychamaDb } from "./mychama/config";
 
@@ -637,10 +639,8 @@ function determineChargeType(reference: string): string {
  * Paystack directly. Applying goes through the SAME transactional handler as
  * the webhook, so a late webhook and this sweep can never double-apply.
  */
-export const reconcileMyChamaIntents = onSchedule({
-  schedule: "every 60 minutes",
-  timeZone: "Africa/Nairobi",
-  region: "us-central1",
+export const jobReconcileMyChamaIntents = onTaskDispatched({
+  ...JOB_QUEUE,
   memory: "256MiB",
   timeoutSeconds: 300,
   secrets: BUNDLE_SECRETS,
@@ -3383,10 +3383,8 @@ export const createUserWithFirebaseAuth = onCall({
 
 
 
-export const expireBusinessTrials = onSchedule({
-  schedule: "0 8 * * 1",
-  timeZone: "Africa/Nairobi",
-  region: "us-central1",
+export const jobExpireBusinessTrials = onTaskDispatched({
+  ...JOB_QUEUE,
   memory: "256MiB",
   timeoutSeconds: 300,
 }, async () => {

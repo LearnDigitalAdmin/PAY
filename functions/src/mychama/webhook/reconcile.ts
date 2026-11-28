@@ -8,7 +8,8 @@
 // timestamp stored in the plot project at  mychamaConfig/cutover { cutoverAt: <epoch ms> }  (see cutover.md).
 // While that doc is missing this sweep does nothing. The legacy sweep keeps everything else until it is deleted.
 import axios from "axios";
-import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { JOB_QUEUE } from "../../scheduler/jobOptions";
 import * as admin from "firebase-admin";
 import { MYCHAMA_PAYSTACK_SECRET_KEY, mychamaDb, plotDb } from "../config";
 
@@ -28,11 +29,9 @@ async function setIfPending(ref: admin.firestore.DocumentReference, patch: Recor
   });
 }
 
-export const reconcileMyChamaIntentsV2 = onSchedule(
+export const jobReconcileMyChamaIntentsV2 = onTaskDispatched(
   {
-    schedule: "every 30 minutes",
-    timeZone: "Africa/Nairobi",
-    region: "us-central1",
+    ...JOB_QUEUE,
     memory: "256MiB",
     timeoutSeconds: 300,
     secrets: BUNDLE_SECRETS,

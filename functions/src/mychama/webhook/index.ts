@@ -10,7 +10,7 @@ import { dispatchChargeFailed, dispatchChargeSuccess, dispatchRefundProcessed, t
 import { verifyPaystackSignature } from "./util";
 import { BUNDLE_SECRETS } from "../../secretsBundle";
 
-export { reconcileMyChamaIntentsV2 } from "./reconcile";
+export { jobReconcileMyChamaIntentsV2 } from "./reconcile";
 
 export const mychamaPaystackCallback = onRequest(
   {

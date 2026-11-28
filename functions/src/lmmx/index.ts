@@ -1,7 +1,8 @@
 // LMMX: standalone Lipa Mdogo Mdogo. Every callable below is region africa-south1 and is named in contract.ts (LmmxCallableMap).
 import { onCall } from "firebase-functions/v2/https";
 import type { CallableRequest } from "firebase-functions/v2/https";
-import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { JOB_QUEUE } from "../scheduler/jobOptions";
 import { BUNDLE_SECRETS } from "../secretsBundle";
 import { COL, X } from "./config";
 import {
@@ -235,8 +236,8 @@ export const handleLmmxCharge = (reference: string, data: { amount?: unknown }) 
 export const handleLmmxTransfer = (event: string, data: unknown) => onTransferEvent(event, (data ?? {}) as never);
 
 // ============================================================================================================ SCHEDULES
-export const lmmx_dailySweep = onSchedule({ schedule: "0 10 * * *", timeZone: "Africa/Nairobi", region: "us-central1", timeoutSeconds: 540, memory: "512MiB", secrets: BUNDLE_SECRETS }, async () => { await dailySweep(); });
-export const lmmx_settlementWorker = onSchedule({ schedule: "every 30 minutes", timeZone: "Africa/Nairobi", region: "us-central1", timeoutSeconds: 300, memory: "512MiB", secrets: BUNDLE_SECRETS }, async () => { await settlementWorker(); });
-export const lmmx_reconcileDaily = onSchedule({ schedule: "0 23 * * *", timeZone: "Africa/Nairobi", region: "us-central1", timeoutSeconds: 300, memory: "512MiB", secrets: BUNDLE_SECRETS }, async () => { await reconcileDaily(); });
-export const lmmx_auditAnchor = onSchedule({ schedule: "55 23 * * *", timeZone: "Africa/Nairobi", region: "us-central1", timeoutSeconds: 120, memory: "256MiB", secrets: BUNDLE_SECRETS }, async () => { await auditAnchor(); });
+export const jobLmmxDailySweep = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 540, memory: "512MiB", secrets: BUNDLE_SECRETS }, async () => { await dailySweep(); });
+export const jobLmmxSettlementWorker = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 300, memory: "512MiB", secrets: BUNDLE_SECRETS }, async () => { await settlementWorker(); });
+export const jobLmmxReconcileDaily = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 300, memory: "512MiB", secrets: BUNDLE_SECRETS }, async () => { await reconcileDaily(); });
+export const jobLmmxAuditAnchor = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 120, memory: "256MiB", secrets: BUNDLE_SECRETS }, async () => { await auditAnchor(); });
 void loadRecipient; void normId; void validIdNumber; void audit; void LMMX_TOP_DESK; void ({} as ChangeDoc);

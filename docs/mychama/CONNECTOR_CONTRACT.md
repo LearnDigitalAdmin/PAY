@@ -17,11 +17,11 @@ Gate for every patch: `git apply --check` on a tree with P0 (and, in the integra
 | `functions/src/mychama/link/**`, `functions/src/mychama/sync/**` (+ Chama patch: `idKey`) | **Track A** |
 | `functions/src/mychama/pay/**`, `functions/src/mychama/webhook/**` (incl. `handlers.ts`), `scripts/mychama/**`, `docs/mychama/cutover.md` | **Track B** |
 | `src/**` (except `src/mychama/{contract,api,index}.ts`), `functions/src/auth/**`, `index.html`, `public/**` | **Track C** |
-| `functions/src/index.ts` | P0 only (wiring + the moves in §3). The legacy MyChama branches and the legacy `reconcileMyChamaIntents` sweep stay in it until the final cutover patch (§11). Hardening of existing rent callables = a separate later patch |
+| `functions/src/index.ts` | P0 only (wiring + the moves in §3). The legacy MyChama branches and the legacy `jobReconcileMyChamaIntents` sweep stay in it until the final cutover patch (§11). Hardening of existing rent callables = a separate later patch |
 
 ## 3. What P0 changed in existing code (behaviour-neutral)
 * `functions/src/index.ts`: the **current** MyChama payment handlers (transactional apply, idempotency inside the transaction, `paidKobo` vs `intent.grossAmount` check — i.e. whatever is in `index.ts` at apply time) + HostPinnacle SMS are **moved verbatim** to `mychama/webhook/handlers.ts` and `mychama/sms.ts`; `mychamaDb()` moved to `mychama/config.ts`; legacy `paystackCallback` still uses them (it keeps handling MyChama references until cutover). Two wiring lines `export * from "./mychama"; export * from "./auth";` are added in the import block near the top of `index.ts` (position is cosmetic — `export *` is hoisted).
-* `reconcileMyChamaIntents` (the 10-minute missed-webhook sweep) **stays in `index.ts`**; the only change is that it now binds `...MYCHAMA_HP_SECRETS` instead of four inline secrets (they moved to `sms.ts`). It still verifies with the OLD key `PAYSTACK_SECRET_KEY` — see §9.
+* `jobReconcileMyChamaIntents` (the 10-minute missed-webhook sweep) **stays in `index.ts`**; the only change is that it now binds `...MYCHAMA_HP_SECRETS` instead of four inline secrets (they moved to `sms.ts`). It still verifies with the OLD key `PAYSTACK_SECRET_KEY` — see §9.
 * New deployable functions (stubs return `not_implemented` / HTTP 501): `mychamaSync`, `mychamaLinkRequestCode`, `mychamaLinkVerifyCode`, `mychamaPayInitiate`, `mychamaPaystackCallback` (all `africa-south1`).
 
 ## 4. Data model (plot project) — see `contract.ts`
@@ -52,7 +52,7 @@ Backend snapshot = chama-side numbers only (`items` with due dates, `totals.over
 * Landlords currently authenticate with a custom login stored in `localStorage` (`agentAuthUser`), profile in `agents/{id}`; tenants use Firebase phone auth. Existing rent callables take `agentId` from the client — hardening is a later separate patch.
 * Split codes/subaccounts (`chama.settlementSplitCode`) belong to the **old** Paystack account and cannot be moved: they must be re-created under the new key before any MyChama charge uses the new key (Track B script / re-onboarding).
 * CYBER (WhatsApp bot, not provided) creates `MCW-` intents and charges with a key: its MyChama flow must switch to the new key; its other `CYBER_` flows stay on the old account.
-* `reconcileMyChamaIntents` verifies pending `MCW-`/`MCA-` intents with the OLD `PAYSTACK_SECRET_KEY`. After the key switch, Paystack (old account) returns 404 for new-account references, and the sweep retires intents older than 1 h as `expired`. A late webhook still applies (the handler does not skip `expired`), but the UI would briefly show a wrong state. Track B ships `webhook/reconcile.ts` (same logic, `MYCHAMA_PAYSTACK_SECRET_KEY`) and the cutover removes/replaces the legacy sweep (§11).
+* `jobReconcileMyChamaIntents` verifies pending `MCW-`/`MCA-` intents with the OLD `PAYSTACK_SECRET_KEY`. After the key switch, Paystack (old account) returns 404 for new-account references, and the sweep retires intents older than 1 h as `expired`. A late webhook still applies (the handler does not skip `expired`), but the UI would briefly show a wrong state. Track B ships `webhook/reconcile.ts` (same logic, `MYCHAMA_PAYSTACK_SECRET_KEY`) and the cutover removes/replaces the legacy sweep (§11).
 * The handlers moved by P0 are already hardened (transactional, amount check against `grossAmount`, audit log on mismatch). Track B adds only what is missing (currency, MCS/MCP/MCX/MCR amount checks).
 * Repo-root `pay_security.patch` and `PAY_reports_engine_webhook.patch` are **already applied** at the base commit.
 
@@ -64,4 +64,4 @@ Backend snapshot = chama-side numbers only (`items` with due dates, `totals.over
 2. Deploy mychama1 (idKey trigger, backfill, index) → backfill → verify.
 3. Merge rules fragment into plot rules; deploy PAY functions + hosting.
 4. Re-create chama split codes under the new account; register `mychamaPaystackCallback` URL in the new Paystack dashboard (test keys first).
-5. Switch Chama + CYBER MyChama flow to the new key; live smoke test; keep the legacy MyChama webhook branch **and** legacy `reconcileMyChamaIntents` until old in-flight references clear (deploy Track B's new sweep at the switch); then remove both in a final patch.
+5. Switch Chama + CYBER MyChama flow to the new key; live smoke test; keep the legacy MyChama webhook branch **and** legacy `jobReconcileMyChamaIntents` until old in-flight references clear (deploy Track B's new sweep at the switch); then remove both in a final patch.
