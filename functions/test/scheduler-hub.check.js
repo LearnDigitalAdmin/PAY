@@ -105,10 +105,11 @@ const count = (w, id) => w.queued.filter((q) => q.id === id).length;
     "checkExpiredSubscriptions", "sendSubscriptionReminders", "checkOverdueInvoices", "runDeskSmsSchedules",
     "desk_sweepRequests", "desk_reconcileTickets", "desk_reconcilePayouts", "desk_prepareSupportPayables", "desk_evaluateMilestones", "desk_closeMonth", "desk_autoPayout"];
   await ok("every one of the 21 retired schedules is covered exactly once (nothing dropped, nothing doubled)", () => {
-    assert.deepStrictEqual([...REG.JOBS.map((j) => j.legacy)].sort(), [...EXPECTED_LEGACY].sort());
-    assert.strictEqual(new Set(REG.JOBS.map((j) => j.id)).size, 21);
+    assert.deepStrictEqual([...REG.JOBS.map((j) => j.legacy).filter(Boolean)].sort(), [...EXPECTED_LEGACY].sort());
+    assert.strictEqual(new Set(REG.JOBS.map((j) => j.id)).size, 25);   // 21 cut-over jobs + 4 PMS multi-user jobs (no legacy)
+    assert.strictEqual(REG.JOBS.filter((j) => j.legacy).length, 21);
     const owners = REG.JOBS.reduce((a, j) => ({ ...a, [j.owner]: (a[j.owner] || 0) + 1 }), {});
-    assert.deepStrictEqual(owners, { PAY: 10, PMS: 4, DESK: 7 });
+    assert.deepStrictEqual(owners, { PAY: 14, PMS: 4, DESK: 7 });
   });
   await ok("ids are camelCase job… (a Cloud Tasks queue id cannot contain underscores) and every cadence is valid", () => {
     for (const j of REG.JOBS) { assert.match(j.id, /^job[A-Z][A-Za-z0-9]*$/, j.id); CRON.validateCadence(j.at); assert.ok(j.timeoutSeconds >= 15 && j.timeoutSeconds <= 1800, j.id); }
@@ -195,7 +196,7 @@ const count = (w, id) => w.queued.filter((q) => q.id === id).length;
     assert.strictEqual(new Set(w.queued.map((q) => q.key)).size, w.queued.length, "a slot was queued twice");
     const expected = (j) => {
       if (j.at.kind === "every") return 14 * (24 * 60 / j.at.minutes);
-      if (j.at.expr === "0 8 * * 1") return 2;                         // Mondays 11-30 and 12-07
+      if (j.at.expr === "0 8 * * 1" || j.at.expr === "0 7 * * 1") return 2;                         // Mondays 11-30 and 12-07
       if (j.at.expr === "0 6 1 * *" || j.at.expr === "0 4 2 * *") return 1;   // 12-01 and 12-02
       return 14;                                                        // daily
     };

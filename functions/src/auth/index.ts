@@ -11,7 +11,10 @@ import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
 
 export * from "./otp";
 
-export interface SyncClaimsResponse { agentId: string; claimsChanged: boolean }
+import { ownerClaims, ownerPermVer, refreshMemberClaims, sameClaims } from "../pmsMultiUser/claims";
+
+/** `pmsRole` / `permVer` are additions (optional for old clients). For a member, agentId is the ACCOUNT ROOT. */
+export interface SyncClaimsResponse { agentId: string; claimsChanged: boolean; pmsRole?: string; permVer?: number }
 
 const KE_MOBILE = /^\+254[17]\d{8}$/;
 
@@ -22,6 +25,14 @@ export const agentSyncClaims = onCall(
     const uid = req.auth.uid;
     const token = req.auth.token as { phone_number?: unknown; otp_phone?: unknown };
     const db = plotDb();
+
+    // 0) a team member (manager, caretaker, office admin, agent, accountant): claims come from the LIVE member doc, never from a
+    //    users/{uid} doc (a member's own users doc is a plain free account). Suspended / removed members get their claims cleared.
+    const member = await refreshMemberClaims(db, uid);
+    if (member && member.member.status !== "removed") {
+      if (member.member.status === "suspended") throw new HttpsError("permission-denied", "Access suspended.");
+      return { agentId: member.rootId, claimsChanged: member.changed, pmsRole: member.member.role, permVer: member.permVer };
+    }
 
     // 1) uid IS the userId (accounts made by createUserWithFirebaseAuth use localId = userId = Firebase uid)
     let agentDoc: admin.firestore.DocumentSnapshot | null = null;
@@ -54,9 +65,11 @@ export const agentSyncClaims = onCall(
     const agentId = agentDoc.id;
     const user = await admin.auth().getUser(uid);
     const existing = (user.customClaims || {}) as Record<string, unknown>;
-    if (existing.role === "landlord" && existing.agentId === agentId) return { agentId, claimsChanged: false };
+    // The owner keeps {role:'landlord', agentId} exactly as before and gains pmsRole/officeId/scope/permVer (contract 3.3).
+    const claims = ownerClaims(agentId, await ownerPermVer(db, agentId));
+    if (sameClaims(existing, claims)) return { agentId, claimsChanged: false, pmsRole: "owner", permVer: claims.permVer };
 
-    await admin.auth().setCustomUserClaims(uid, { ...existing, role: "landlord", agentId });
-    return { agentId, claimsChanged: true };
+    await admin.auth().setCustomUserClaims(uid, { ...existing, ...claims });
+    return { agentId, claimsChanged: true, pmsRole: "owner", permVer: claims.permVer };
   }
 );

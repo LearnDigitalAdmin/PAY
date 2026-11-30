@@ -47,6 +47,9 @@ import { firstName } from "./lmm/dear";
 import { createSealedRecipient } from "./lmm/recipient";
 import { LMM_SEAL_KEY } from "./lmm/seal";
 import { sendHpSms } from "./hpSms";
+import { authorizeSetupAccount } from "./pmsMultiUser/setupAuth";
+import { gatePaystackRent } from "./pmsMultiUser/paystackRent";
+export * from "./pmsMultiUser";
 export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, jobLmmDailySweep } from "./lmm";
 export * from "./lmmx";
 import { getDeskConfig } from "./desk/config";
@@ -1197,6 +1200,8 @@ interface SetupAccountRequest {
   phone: string;
   userId: string;
   pId?: string; 
+  /** Multi-user: set up the OWN Paystack account of this office (users/{userId}/offices/{officeId}); writes to the office, never to the root. */
+  officeId?: string;
 }
 
 interface ChargeCustomerRequest {
@@ -1267,7 +1272,7 @@ export const setupAccount = onCall({
       );
     }
 
-    const { businessName, settlementBank, bankCode, accountNumber, email, name, phone, userId, pId } = request.data;
+    const { businessName, settlementBank, bankCode, accountNumber, email, name, phone, userId, pId, officeId } = request.data;
 
     // Validate required fields
     if (!businessName || !settlementBank || !accountNumber || !email || !name || !phone || !userId) {
@@ -1276,6 +1281,9 @@ export const setupAccount = onCall({
         "All fields are required"
       );
     }
+
+    // WHO may set payouts for this target: its owner, that operator, or the office admin of an office on its own Paystack (never "any signed-in user").
+    const setupKind = await authorizeSetupAccount(db, request.auth, { userId: String(userId), pId, officeId });
 
     // Validate and format account number
     let formattedAccountNumber = accountNumber.replace(/[\s-]/g, '');
@@ -1412,6 +1420,21 @@ export const setupAccount = onCall({
     const subaccountData = paystackResponse.data.data;
 
     // Write to Firestore - Update user's paymentInfo
+    if (setupKind === "office") {
+      // an office's own account lives on the office; the root's paymentInfo is never touched
+      await db.doc(`users/${userId}/offices/${String(officeId)}`).update({
+        paymentInfo: {
+          accountId: subaccountData.subaccount_code, split: commissionRate, businessName, settlementBank: storedBankLabel, settlementType,
+          settlementBankCode: validBankCode, accountNumber: formattedAccountNumber, email, name, phone: formattedPhone,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(), paystackIntegrationCode: subaccountData.integration, active: subaccountData.is_verified,
+        },
+      });
+      await db.collection("paymentAccounts").doc(`${userId}_${String(officeId)}`).set({
+        userId, officeId: String(officeId), subaccountCode: subaccountData.subaccount_code, businessName, settlementBank: storedBankLabel, settlementType,
+        settlementBankCode: validBankCode, accountNumber: formattedAccountNumber, commissionRate, tier: userTier, active: true, createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return { success: true, message: "Office payout account set up", subaccountCode: subaccountData.subaccount_code };
+    }
     if (pId) {
       await db.collection("agents").doc(userId).update({
       paymentInfo: {
@@ -2554,7 +2577,7 @@ async function handleAgentPayment(
     let settled: { amountPaid: number; arrears: number; isPaid: boolean } | null = null;
     if (invoiceId && tx.agentId && Number.isSafeInteger(tx.rentMinor)) {
       try {
-        settled = await settleRentInvoice(String(tx.agentId), String(invoiceId), reference, tx.rentMinor / 100);
+        settled = await settleRentInvoice(String(tx.agentId), String(invoiceId), reference, tx.rentMinor / 100, String(tx.provider || "mpesa"));
       } catch (e: any) {
         console.error(`settleRentInvoice ${reference} failed:`, e?.message || e);
       }
@@ -2628,8 +2651,10 @@ async function handleAgentPayment(
  * `paidNotifiedAmount` tells PMS's payment-SMS job this payment is already announced from here (no duplicate SMS).
  * Returns null when the invoice document has not been synced up from PMS yet (PMS then derives it from the transactions).
  */
-async function settleRentInvoice(agentId: string, invoiceId: string, reference: string, rentKes: number): Promise<{ amountPaid: number; arrears: number; isPaid: boolean } | null> {
+async function settleRentInvoice(agentId: string, invoiceId: string, reference: string, rentKes: number, method = "mpesa"): Promise<{ amountPaid: number; arrears: number; isPaid: boolean } | null> {
   const r2 = (n: number) => Math.round(n * 100) / 100;
+  // Multi-user: the payment is recorded through the fingerprint gate first. A collision with a different manual entry holds it in a conflict.
+  if (await gatePaystackRent(db, agentId, invoiceId, reference, rentKes, method) === "held") return null;
   const ref = db.collection("users").doc(agentId).collection("invoices").doc(invoiceId);
   return db.runTransaction(async (t) => {
     const snap = await t.get(ref);

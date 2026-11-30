@@ -48,6 +48,19 @@ Cloud Scheduler ── schedulerHub (PAY, every 5 min) ── reads functions/sr
 
 The sub-hourly jobs are offset by 5-minute steps so they no longer all start at the same instant.
 
+### PMS multi-user jobs (added with the multi-user release; they replace no old scheduler)
+
+These four have no retired function, so they are not part of the 21-job cutover and `scheduler-cutover.sh` ignores them (it only reads registry lines that carry `legacy:`). Deploy them with the rest of PAY: `bash deploy-batches.PAY.sh jobPmsConflictNag jobPmsSalaryAccrual jobPmsRollup jobPmsStaleInvites`. The hub picks them up on its next tick (first sight only records a baseline).
+
+| Job function | Repo | When | What |
+|---|---|---|---|
+| `jobPmsConflictNag` | PAY | hourly (:40) | Open sync conflicts: +4 h SMS to the office admin, +24 h escalate to the owner (persistent notification + SMS), +72 h one SMS a day to both. Never resolves anything; the persistent notifications clear only when `pmsResolveConflict` runs. Also resumes property fan-outs that stalled for more than 10 minutes. Needs the `syncConflicts` collection-group index (`status` ascending), see DEPLOY_MULTIUSER.md. |
+| `jobPmsSalaryAccrual` | PAY | daily 05:30 | From each member's `payDay` on, posts one `businessExpenses` row `salary:{uid}:{yyyy-mm}` (category `salary`, cost centre office or HO). Deterministic id: re-runs and missed days cannot double-post. |
+| `jobPmsRollup` | PAY | nightly 02:30 | Writes `users/{root}/rollups/{yyyy-mm}/{offices,agents}/{id}` for this and last month. Run it now with `runNow: ["jobPmsRollup"]` in `schedulerConfig/hub` (or `bash scripts/scheduler-ctl.sh run jobPmsRollup`). Stops cleanly at about 8 minutes; the next run carries on. |
+| `jobPmsStaleInvites` | PAY | Monday 07:00 | Sets `staleInviteAt` on members still `invited` after 14 days, and tells whoever invited them. |
+
+Every job is safe to re-run and safe to skip: pausing the hub or disabling a job loses no data, the next slot catches up.
+
 ## Guarantees
 
 * **At most once per slot.** The Cloud Tasks task id is `<job>-<slot>`; two overlapping ticks cannot queue the same slot twice.

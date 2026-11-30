@@ -27,20 +27,20 @@ const claimId = (kind: "id" | "phone", key: string) => `${kind}_${key}`;
 
 export interface ExistingAccount {
   uid: string;
-  matchedBy: "id" | "phone";
+  matchedBy: "id" | "phone" | "email";
   email?: string;
   emailHint: string;     // j***@gmail.com — enough to recognise it, not enough to harvest it
   isTrial: boolean;
   tier: string;
 }
 
-function maskEmail(email?: string): string {
+export function maskEmail(email?: string): string {
   if (!email || !email.includes("@")) return "";
   const [name, domain] = email.split("@");
   return `${name.slice(0, 1)}${"*".repeat(Math.max(2, Math.min(name.length - 1, 5)))}@${domain}`;
 }
 
-function toExisting(doc: admin.firestore.QueryDocumentSnapshot | admin.firestore.DocumentSnapshot, by: "id" | "phone"): ExistingAccount {
+function toExisting(doc: admin.firestore.QueryDocumentSnapshot | admin.firestore.DocumentSnapshot, by: "id" | "phone" | "email"): ExistingAccount {
   const d = (doc.data() ?? {}) as Record<string, any>;
   return { uid: doc.id, matchedBy: by, email: d.email, emailHint: maskEmail(d.email), isTrial: d.isTrial === true, tier: String(d.tier ?? "free") };
 }
@@ -50,7 +50,7 @@ function toExisting(doc: admin.firestore.QueryDocumentSnapshot | admin.firestore
  * accounts made with a custom UID, then the stored id fields), then every stored shape of the phone.
  */
 export async function findExistingAccount(
-  db: admin.firestore.Firestore, p: { idNumber?: unknown; phone?: unknown },
+  db: admin.firestore.Firestore, p: { idNumber?: unknown; phone?: unknown; email?: unknown },
 ): Promise<ExistingAccount | null> {
   const users = db.collection("users");
   const idKey = normalizeIdKey(p.idNumber);
@@ -69,7 +69,44 @@ export async function findExistingAccount(
     const byPhone = await users.where("phone", "in", variants).limit(1).get();
     if (!byPhone.empty) return toExisting(byPhone.docs[0], "phone");
   }
+  const email = normalizeEmailKey(p.email);
+  if (email) {
+    const byEmail = await users.where("email", "in", [...new Set([email, String(p.email ?? "").trim()])]).limit(1).get();
+    if (!byEmail.empty) return toExisting(byEmail.docs[0], "email");
+  }
   return null;
+}
+
+/** Lower-cased, trimmed e-mail, or "" when it is not one. */
+export const normalizeEmailKey = (raw: unknown): string => {
+  const e = String(raw ?? "").trim().toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : "";
+};
+
+/**
+ * Every account that owns this ID number, phone or e-mail (findExistingAccount stops at the first). Used by the PMS
+ * multi-user "already registered" check, which needs ALL matches so the admin can tell whether it is the same person.
+ */
+export async function findExistingAccounts(
+  db: admin.firestore.Firestore, p: { idNumber?: unknown; phone?: unknown; email?: unknown },
+): Promise<Array<ExistingAccount & { name?: string; phone?: string; firebaseAuthUid?: string; data: Record<string, any> }>> {
+  const users = db.collection("users");
+  const found = new Map<string, admin.firestore.DocumentSnapshot>();
+  const keep = (docs: admin.firestore.DocumentSnapshot[], by: "id" | "phone" | "email") => { for (const d of docs) if (d.exists && !found.has(d.id)) { (d as any).__by = by; found.set(d.id, d); } };
+  const idKey = normalizeIdKey(p.idNumber);
+  if (idKey) {
+    const direct = await Promise.all([...new Set([idKey, `0${idKey}`, String(p.idNumber ?? "").trim()])].filter(Boolean).map((c) => users.doc(c).get()));
+    keep(direct, "id");
+    keep((await users.where("localId", "in", [idKey, `0${idKey}`, ...(Number(idKey) ? [Number(idKey)] : [])]).limit(5).get()).docs, "id");
+  }
+  const variants = phoneStorageVariants(p.phone);
+  if (variants.length) keep((await users.where("phone", "in", variants).limit(5).get()).docs, "phone");
+  const email = normalizeEmailKey(p.email);
+  if (email) keep((await users.where("email", "in", [...new Set([email, String(p.email ?? "").trim()])]).limit(5).get()).docs, "email");
+  return [...found.values()].map((d) => {
+    const data = (d.data() ?? {}) as Record<string, any>;
+    return { ...toExisting(d, ((d as any).__by ?? "id") as "id" | "phone" | "email"), name: data.name, phone: data.phone, firebaseAuthUid: data.firebaseAuthUid, data };
+  });
 }
 
 /** True when this ID or phone has already been given a trial (even if that account has since been deleted). */

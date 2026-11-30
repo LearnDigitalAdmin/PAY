@@ -17,6 +17,7 @@ import { getOrCreateFlatSplit, type FlatSub } from "./split";
 import { writeDeskAudit } from "./events";
 import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "./paystack";
 import type { DeskCommission } from "./types";
+import { resolveSettlementAccount, type SettlementAccount } from "../pmsMultiUser/settlement";
 
 export interface RentChargeInput {
   email: string;
@@ -51,8 +52,13 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
   const landlordDoc = await db.collection("users").doc(agentId).get();
   if (!landlordDoc.exists) throw new HttpsError("not-found", "Agent not found in database");
   const landlord = landlordDoc.data() as { paymentInfo?: { accountId?: string }; tier?: string; landlordCode?: string };
-  const landlordSub = landlord.paymentInfo?.accountId;
-  if (!landlordSub) throw new HttpsError("failed-precondition", "Agent has not set up payment account. Please configure payment details first.");
+  // Multi-user: the property's office may settle to its OWN Paystack account (office `own`), otherwise to the account root.
+  const invoiceProperty = (await db.doc(`users/${agentId}/invoices/${invoiceId}`).get()).data()?.propertyId ?? null;
+  let settlement: SettlementAccount;
+  try { settlement = await resolveSettlementAccount(db, agentId, invoiceProperty, landlord as Record<string, any>); }
+  catch { throw new HttpsError("failed-precondition", "Agent has not set up payment account. Please configure payment details first."); }
+  const landlordSub = settlement.accountId;
+  const settlementOfficeId = settlement.officeId;
 
   // Desk part: only a desk that OWNS this landlord earns on rent. Any failure degrades to the normal two-way split.
   let ownerDesk: { agentId: string; agentCode: string; subaccountCode: string } | null = null;
@@ -92,7 +98,7 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
     reference,
     split_code: splitCode,
     metadata: {
-      userId, userName, invoiceId, billingMonth, arrears, agentId, originalAmount: amount,
+      userId, userName, invoiceId, billingMonth, arrears, agentId, originalAmount: amount, officeId: settlementOfficeId,
       rentMinor: fees.rentMinor, tenantFeeMinor: fees.tenantFeeMinor, chargeMinor: fees.chargeMinor, netPayoutMinor: fees.netPayoutMinor,
       ...(input.desk ? { deskBatchId: input.desk.batchId, deskAgentId: input.desk.agentId } : {}),
     },
@@ -122,7 +128,7 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
   );
 
   const txnDoc: Record<string, unknown> = {
-    userName, email, phone: formattedPhone, provider, currency, userId, agentId, invoiceId, billingMonth, amount, arrears,
+    userName, email, phone: formattedPhone, provider, currency, userId, agentId, invoiceId, billingMonth, amount, arrears, officeId: settlementOfficeId,
     status, reference: tx.reference, displayText: tx.display_text, accountReference: tx.account_reference, splitCode,
     // the money, so the books can be audited from the document alone
     tier: String(landlord.tier ?? "").toLowerCase() || null,

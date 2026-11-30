@@ -22,8 +22,8 @@ export type JobOwner = "PAY" | "PMS" | "DESK";
 export interface JobDef {
   /** Task-queue function id. camelCase on purpose: a Cloud Tasks queue id cannot contain underscores. */
   id: string;
-  /** The retired scheduled function this replaces (its old Cloud Scheduler job is deleted in the cutover). */
-  legacy: string;
+  /** The retired scheduled function this replaces (its old Cloud Scheduler job is deleted in the cutover). Absent for jobs that never had a legacy scheduler (PMS multi-user). */
+  legacy?: string;
   /** Repo that contains the function. */
   owner: JobOwner;
   at: Cadence;
@@ -63,6 +63,16 @@ export const JOBS: JobDef[] = [
   // it may only be 4 minutes late (23:55-23:59) and is otherwise skipped, as Cloud Scheduler would have skipped it.
   { id: "jobLmmxAuditAnchor", legacy: "lmmx_auditAnchor", owner: "PAY", at: cron("55 23 * * *"), catchUpMinutes: 4, timeoutSeconds: 120,
     what: "daily 23:55: record the audit-chain head for the day" },
+
+  // ---- PMS multi-user (new; no legacy scheduler, so no `legacy:` and not part of the 21-job cutover) ------------------------
+  { id: "jobPmsConflictNag", owner: "PAY", at: every(60, 40), timeoutSeconds: 540,
+    what: "hourly: nag ladder for open sync conflicts (+4h SMS admin, +24h escalate owner, +72h daily); resumes stalled property fan-outs" },
+  { id: "jobPmsSalaryAccrual", owner: "PAY", at: cron("30 5 * * *"), timeoutSeconds: 540,
+    what: "daily 05:30: post salary expense rows on each member's pay day (idempotent per member and month)" },
+  { id: "jobPmsRollup", owner: "PAY", at: cron("30 2 * * *"), timeoutSeconds: 540,
+    what: "nightly 02:30 (or runNow): per-office and per-agent rollups for this and last month" },
+  { id: "jobPmsStaleInvites", owner: "PAY", at: cron("0 7 * * 1"), catchUpMinutes: 720, timeoutSeconds: 300,
+    what: "Monday 07:00: flag invites never activated after 14 days" },
 
   // ---- PMS ---------------------------------------------------------------------------------------------------------------
   { id: "jobCheckExpiredSubscriptions", legacy: "checkExpiredSubscriptions", owner: "PMS", at: cron("0 8 * * 1"), catchUpMinutes: 720, timeoutSeconds: 60,
