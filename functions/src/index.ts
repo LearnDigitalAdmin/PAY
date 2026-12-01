@@ -3208,9 +3208,12 @@ export const createUserWithFirebaseAuth = onCall({
     }
     const formattedPhone = phoneCheck.e164;
 
+    // The app sends the National ID as a number; Firebase Auth uids and document ids must be non-empty strings.
+    const localId = userData.localId != null && String(userData.localId).trim() !== "" ? String(userData.localId).trim() : undefined;
+
     // One person, one account, one trial. The National ID is userData.localId (it becomes the document id / UID).
     const identityDb = admin.firestore();
-    const idForIdentity = userData.localId;
+    const idForIdentity = localId;
     const existing = await findExistingAccount(identityDb, { idNumber: idForIdentity, phone: formattedPhone });
     if (existing) {
       const what = existing.matchedBy === "id" ? "National ID number" : "phone number";
@@ -3239,9 +3242,9 @@ export const createUserWithFirebaseAuth = onCall({
     };
 
     // If custom UID provided (agent-created), use it
-    if (userData.localId) {
-      authUserOptions.uid = userData.localId;
-      console.log(`Using custom UID: ${userData.localId}`);
+    if (localId) {
+      authUserOptions.uid = localId;
+      console.log(`Using custom UID: ${localId}`);
     }
 
     // Create user in Firebase Auth
@@ -3251,7 +3254,7 @@ export const createUserWithFirebaseAuth = onCall({
     // ... unchanged code above stays the same until the expiry/tier section ...
 
     // Determine document ID: use localId if provided, otherwise use generated UID
-    const documentId = userData.localId || userRecord.uid;
+    const documentId = localId || userRecord.uid;
 
     const db = admin.firestore();
     const userDocRef = db.collection('users').doc(documentId);
@@ -3344,7 +3347,7 @@ export const createUserWithFirebaseAuth = onCall({
         isTrial: firestoreUserData.isTrial,
         tokens: firestoreUserData.tokens,
         assetType: userData.assetType,
-        isCustomUid: !!userData.localId,
+        isCustomUid: !!localId,
         subscriptionExpiry: firestoreUserData.subscriptionExpiry?.toDate() ?? null,
       },
     };
