@@ -79,7 +79,7 @@ export interface AgentAccount {
 export interface Invoice {
   id: string;
   localId: number;
-  tenantId: number;
+  tenantId: number | string;
   propertyId: number;
   agentUserId: string;
   billingMonth: string;
@@ -265,12 +265,11 @@ export class TenantService {
     try {
       const invoices: Invoice[] = [];
       
-      const q = query(
-        collectionGroup(db, 'tenants'),
-        where('localId', '==', parseInt(tenantId))
-      );
-      
-      const querySnapshot = await getDocs(q);
+      const idStr = String(tenantId).trim();
+      // Text first (new data); numeric only if it round-trips exactly (legacy rows such as 12344321), never for leading zeros.
+      const variants: (string | number)[] = [idStr];
+      if (/^[1-9]\d{0,14}$/.test(idStr)) variants.push(Number(idStr));
+      let querySnapshot = await getDocs(query(collectionGroup(db, 'tenants'), where('localId', 'in', variants)));
       
       if (querySnapshot.empty) {
         return [];
@@ -282,7 +281,7 @@ export class TenantService {
 
       const invoicesQuery = query(
         collection(db, 'users', userId, 'invoices'),
-        where('tenantId', '==', parseInt(tenantId)),
+        where('tenantId', 'in', variants),
         orderBy('dueDate', 'desc')
       );
 

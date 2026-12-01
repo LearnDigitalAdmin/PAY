@@ -10,8 +10,10 @@ export interface OpenInvoice { id: string; billingMonth: string; dueDate: string
 /** The tenant's unpaid invoices, oldest due date first. */
 export async function openInvoices(agentId: string, tenantId: string): Promise<OpenInvoice[]> {
   const base = db().collection("users").doc(agentId).collection("invoices");
-  let snap = await base.where("tenantId", "==", Number(tenantId)).get();
-  if (snap.empty) snap = await base.where("tenantId", "==", tenantId).get();
+  // Tenant IDs are text (national IDs keep leading zeros, may exceed 2^53). String first; a numeric lookup is only
+  // legacy-safe when the number round-trips exactly, so "012345678" can never match 12345678.
+  let snap = await base.where("tenantId", "==", String(tenantId)).get();
+  if (snap.empty && /^[1-9]\d{0,14}$/.test(String(tenantId))) snap = await base.where("tenantId", "==", Number(tenantId)).get();
   return snap.docs
     .map((d) => { const x = d.data(); return { id: d.id, billingMonth: String(x.billingMonth ?? ""), dueDate: String(x.dueDate ?? ""), isPaid: x.isPaid === true, total: Number(x.totalAmount) || 0, paid: Number(x.amountPaid) || 0 }; })
     .filter((x) => !x.isPaid && x.total - x.paid > 0.004)

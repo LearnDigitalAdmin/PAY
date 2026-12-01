@@ -10,7 +10,8 @@ export type IdKind = "property" | "unit" | "tenant" | "invoice";
 /** Contract 7: on accounts with offices an invoice number is INV-{office.code}-{yyyymm}-{seq}, seq from the invoice lease. */
 export const invoiceNumber = (officeCode: string | null | undefined, billingMonth: string, seq: number): string =>
   officeCode ? `INV-${officeCode}-${billingMonth.replace("-", "")}-${seq}` : `INV-${billingMonth.replace("-", "")}-${seq}`;
-export const KINDS: IdKind[] = ["property", "unit", "tenant", "invoice"];
+/** Kinds a device may lease. "tenant" is deliberately absent (see pmsLeaseIds); initCounters skips it too. */
+export const KINDS: IdKind[] = ["property", "unit", "invoice"];
 export const BLOCK_SIZE: Record<IdKind, number> = { property: 20, unit: 100, tenant: 100, invoice: 200 };
 /** Where the legacy per-device ranges began (Database.tsx); a counter is never initialised below these. */
 export const RANGE_START: Record<IdKind, number> = { property: 111, unit: 111001, tenant: 11111, invoice: 1111111 };
@@ -43,7 +44,9 @@ export const pmsLeaseIds = onCall({ region: REGION, memory: "256MiB", timeoutSec
     const db = plotDb();
     const a = await resolveActor(db, req.auth);
     const kind = (req.data as { kind?: string } | undefined)?.kind as IdKind;
-    if (!KINDS.includes(kind)) throw new HttpsError("invalid-argument", "kind must be property, unit, tenant or invoice");
+    // Tenant ids are the national ID the user types, never leased. Old clients asking get a clear, final answer.
+    if ((kind as string) === "tenant") throw new HttpsError("failed-precondition", "tenant-ids-not-leased");
+    if (!KINDS.includes(kind)) throw new HttpsError("invalid-argument", "kind must be property, unit or invoice");
     if (!canLease(a, kind)) throw new HttpsError("permission-denied", "forbidden-role");
     const count = (req.data as { count?: unknown }).count;
     const deviceId = typeof (req.data as any)?.deviceId === "string" ? (req.data as any).deviceId : undefined;

@@ -39,21 +39,21 @@ const scoped = (db, uids, office, props = [7]) => {
     assert.strictEqual((await L.leaseIds(db, "root1", "tenant", 99999, "u")).to - 11216 + 1, 500);
     db.seed({ "users/root1/idCounters/property": { next: 5 } }); assert.strictEqual((await L.leaseIds(db, "root1", "property", 1, "u")).from, 111);
   });
-  await ok("pmsLeaseIds: kind validated; caretaker/accountant refused; an agent may lease tenant+invoice ids but not property ids", async () => {
+  await ok("pmsLeaseIds: kind validated; caretaker/accountant refused; an agent may lease invoice ids but not property ids; tenant ids are never leased", async () => {
     useDb(seed()); fakeAuth({});
     assert.strictEqual((await call(L.pmsLeaseIds, ownerAuth("root1"), { kind: "property" })).from, 111);
     await rejects(call(L.pmsLeaseIds, ownerAuth("root1"), { kind: "bogus" }), "invalid-argument");
     assert.ok((await call(L.pmsLeaseIds, memberAuth("AG1", "root1"), { kind: "invoice" })).from);
     await rejects(call(L.pmsLeaseIds, memberAuth("AG1", "root1"), { kind: "property" }), "permission-denied");
-    await rejects(call(L.pmsLeaseIds, memberAuth("CT1", "root1"), { kind: "tenant" }), "permission-denied");
+    await rejects(call(L.pmsLeaseIds, memberAuth("CT1", "root1"), { kind: "tenant" }), "failed-precondition");
   });
   await ok("pmsInitCounters: max existing cloud id + 1 (units under properties), at least the range start, idempotent, never lowers", async () => {
     const db = useDb(seed().seed({ "users/root1/properties/11200": {}, "users/root1/properties/11200/units/11200005": {}, "users/root1/tenants/500": {} })); fakeAuth({});
     await call(L.pmsInitCounters, ownerAuth("root1"), {});
     const c = (k) => db.get(`users/root1/idCounters/${k}`).next;
-    assert.deepStrictEqual([c("property"), c("unit"), c("tenant"), c("invoice")], [11201, 11200006, 11113, 1111113]);
+    assert.deepStrictEqual([c("property"), c("unit"), c("invoice")], [11201, 11200006, 1111113]);
     db.seed({ "users/root1/idCounters/property": { next: 20000 } }); await call(L.pmsInitCounters, ownerAuth("root1"), {}); await call(L.pmsInitCounters, ownerAuth("root1"), {});
-    assert.deepStrictEqual([c("property"), c("tenant")], [20000, 11113]);
+    assert.deepStrictEqual([c("property"), c("invoice")], [20000, 1111113]);
     await rejects(call(L.pmsInitCounters, memberAuth("ADM1", "root1"), {}), "permission-denied");
   });
   await ok("invoice number: INV-{office.code}-{yyyymm}-{seq} on accounts with offices, unchanged format otherwise", () => { assert.strictEqual(L.invoiceNumber("NBO", "2026-11", 1111120), "INV-NBO-202611-1111120"); assert.strictEqual(L.invoiceNumber(null, "2026-11", 5), "INV-202611-5"); });

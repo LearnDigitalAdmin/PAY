@@ -1,0 +1,112 @@
+diff --git a/functions/src/lmm/invoices.ts b/functions/src/lmm/invoices.ts
+index a482268..f35943d 100644
+--- a/functions/src/lmm/invoices.ts
++++ b/functions/src/lmm/invoices.ts
+@@ -10,8 +10,10 @@ export interface OpenInvoice { id: string; billingMonth: string; dueDate: string
+ /** The tenant's unpaid invoices, oldest due date first. */
+ export async function openInvoices(agentId: string, tenantId: string): Promise<OpenInvoice[]> {
+   const base = db().collection("users").doc(agentId).collection("invoices");
+-  let snap = await base.where("tenantId", "==", Number(tenantId)).get();
+-  if (snap.empty) snap = await base.where("tenantId", "==", tenantId).get();
++  // Tenant IDs are text (national IDs keep leading zeros, may exceed 2^53). String first; a numeric lookup is only
++  // legacy-safe when the number round-trips exactly, so "012345678" can never match 12345678.
++  let snap = await base.where("tenantId", "==", String(tenantId)).get();
++  if (snap.empty && /^[1-9]\d{0,14}$/.test(String(tenantId))) snap = await base.where("tenantId", "==", Number(tenantId)).get();
+   return snap.docs
+     .map((d) => { const x = d.data(); return { id: d.id, billingMonth: String(x.billingMonth ?? ""), dueDate: String(x.dueDate ?? ""), isPaid: x.isPaid === true, total: Number(x.totalAmount) || 0, paid: Number(x.amountPaid) || 0 }; })
+     .filter((x) => !x.isPaid && x.total - x.paid > 0.004)
+diff --git a/functions/src/pmsMultiUser/leases.ts b/functions/src/pmsMultiUser/leases.ts
+index 466414b..4c61d64 100644
+--- a/functions/src/pmsMultiUser/leases.ts
++++ b/functions/src/pmsMultiUser/leases.ts
+@@ -10,7 +10,8 @@ export type IdKind = "property" | "unit" | "tenant" | "invoice";
+ /** Contract 7: on accounts with offices an invoice number is INV-{office.code}-{yyyymm}-{seq}, seq from the invoice lease. */
+ export const invoiceNumber = (officeCode: string | null | undefined, billingMonth: string, seq: number): string =>
+   officeCode ? `INV-${officeCode}-${billingMonth.replace("-", "")}-${seq}` : `INV-${billingMonth.replace("-", "")}-${seq}`;
+-export const KINDS: IdKind[] = ["property", "unit", "tenant", "invoice"];
++/** Kinds a device may lease. "tenant" is deliberately absent (see pmsLeaseIds); initCounters skips it too. */
++export const KINDS: IdKind[] = ["property", "unit", "invoice"];
+ export const BLOCK_SIZE: Record<IdKind, number> = { property: 20, unit: 100, tenant: 100, invoice: 200 };
+ /** Where the legacy per-device ranges began (Database.tsx); a counter is never initialised below these. */
+ export const RANGE_START: Record<IdKind, number> = { property: 111, unit: 111001, tenant: 11111, invoice: 1111111 };
+@@ -43,7 +44,9 @@ export const pmsLeaseIds = onCall({ region: REGION, memory: "256MiB", timeoutSec
+     const db = plotDb();
+     const a = await resolveActor(db, req.auth);
+     const kind = (req.data as { kind?: string } | undefined)?.kind as IdKind;
+-    if (!KINDS.includes(kind)) throw new HttpsError("invalid-argument", "kind must be property, unit, tenant or invoice");
++    // Tenant ids are the national ID the user types, never leased. Old clients asking get a clear, final answer.
++    if ((kind as string) === "tenant") throw new HttpsError("failed-precondition", "tenant-ids-not-leased");
++    if (!KINDS.includes(kind)) throw new HttpsError("invalid-argument", "kind must be property, unit or invoice");
+     if (!canLease(a, kind)) throw new HttpsError("permission-denied", "forbidden-role");
+     const count = (req.data as { count?: unknown }).count;
+     const deviceId = typeof (req.data as any)?.deviceId === "string" ? (req.data as any).deviceId : undefined;
+diff --git a/functions/test/pms-fanout.check.js b/functions/test/pms-fanout.check.js
+index 96efe8d..0c484d2 100644
+--- a/functions/test/pms-fanout.check.js
++++ b/functions/test/pms-fanout.check.js
+@@ -39,21 +39,21 @@ const scoped = (db, uids, office, props = [7]) => {
+     assert.strictEqual((await L.leaseIds(db, "root1", "tenant", 99999, "u")).to - 11216 + 1, 500);
+     db.seed({ "users/root1/idCounters/property": { next: 5 } }); assert.strictEqual((await L.leaseIds(db, "root1", "property", 1, "u")).from, 111);
+   });
+-  await ok("pmsLeaseIds: kind validated; caretaker/accountant refused; an agent may lease tenant+invoice ids but not property ids", async () => {
++  await ok("pmsLeaseIds: kind validated; caretaker/accountant refused; an agent may lease invoice ids but not property ids; tenant ids are never leased", async () => {
+     useDb(seed()); fakeAuth({});
+     assert.strictEqual((await call(L.pmsLeaseIds, ownerAuth("root1"), { kind: "property" })).from, 111);
+     await rejects(call(L.pmsLeaseIds, ownerAuth("root1"), { kind: "bogus" }), "invalid-argument");
+     assert.ok((await call(L.pmsLeaseIds, memberAuth("AG1", "root1"), { kind: "invoice" })).from);
+     await rejects(call(L.pmsLeaseIds, memberAuth("AG1", "root1"), { kind: "property" }), "permission-denied");
+-    await rejects(call(L.pmsLeaseIds, memberAuth("CT1", "root1"), { kind: "tenant" }), "permission-denied");
++    await rejects(call(L.pmsLeaseIds, memberAuth("CT1", "root1"), { kind: "tenant" }), "failed-precondition");
+   });
+   await ok("pmsInitCounters: max existing cloud id + 1 (units under properties), at least the range start, idempotent, never lowers", async () => {
+     const db = useDb(seed().seed({ "users/root1/properties/11200": {}, "users/root1/properties/11200/units/11200005": {}, "users/root1/tenants/500": {} })); fakeAuth({});
+     await call(L.pmsInitCounters, ownerAuth("root1"), {});
+     const c = (k) => db.get(`users/root1/idCounters/${k}`).next;
+-    assert.deepStrictEqual([c("property"), c("unit"), c("tenant"), c("invoice")], [11201, 11200006, 11113, 1111113]);
++    assert.deepStrictEqual([c("property"), c("unit"), c("invoice")], [11201, 11200006, 1111113]);
+     db.seed({ "users/root1/idCounters/property": { next: 20000 } }); await call(L.pmsInitCounters, ownerAuth("root1"), {}); await call(L.pmsInitCounters, ownerAuth("root1"), {});
+-    assert.deepStrictEqual([c("property"), c("tenant")], [20000, 11113]);
++    assert.deepStrictEqual([c("property"), c("invoice")], [20000, 1111113]);
+     await rejects(call(L.pmsInitCounters, memberAuth("ADM1", "root1"), {}), "permission-denied");
+   });
+   await ok("invoice number: INV-{office.code}-{yyyymm}-{seq} on accounts with offices, unchanged format otherwise", () => { assert.strictEqual(L.invoiceNumber("NBO", "2026-11", 1111120), "INV-NBO-202611-1111120"); assert.strictEqual(L.invoiceNumber(null, "2026-11", 5), "INV-202611-5"); });
+diff --git a/src/Firebase.tsx b/src/Firebase.tsx
+index f0467a8..9c67dca 100644
+--- a/src/Firebase.tsx
++++ b/src/Firebase.tsx
+@@ -79,7 +79,7 @@ export interface AgentAccount {
+ export interface Invoice {
+   id: string;
+   localId: number;
+-  tenantId: number;
++  tenantId: number | string;
+   propertyId: number;
+   agentUserId: string;
+   billingMonth: string;
+@@ -265,12 +265,11 @@ export class TenantService {
+     try {
+       const invoices: Invoice[] = [];
+       
+-      const q = query(
+-        collectionGroup(db, 'tenants'),
+-        where('localId', '==', parseInt(tenantId))
+-      );
+-      
+-      const querySnapshot = await getDocs(q);
++      const idStr = String(tenantId).trim();
++      // Text first (new data); numeric only if it round-trips exactly (legacy rows such as 12344321), never for leading zeros.
++      const variants: (string | number)[] = [idStr];
++      if (/^[1-9]\d{0,14}$/.test(idStr)) variants.push(Number(idStr));
++      let querySnapshot = await getDocs(query(collectionGroup(db, 'tenants'), where('localId', 'in', variants)));
+       
+       if (querySnapshot.empty) {
+         return [];
+@@ -282,7 +281,7 @@ export class TenantService {
+ 
+       const invoicesQuery = query(
+         collection(db, 'users', userId, 'invoices'),
+-        where('tenantId', '==', parseInt(tenantId)),
++        where('tenantId', 'in', variants),
+         orderBy('dueDate', 'desc')
+       );
+ 
