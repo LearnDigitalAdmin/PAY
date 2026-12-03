@@ -25,7 +25,7 @@ export async function resolveOwner(db: Db, ownerId: string): Promise<OwnerRef | 
   const snap = await db.collection("users").doc(userId).collection("properties").doc(propertyId).get();
   const p = snap.data();
   // Defence in depth: the property document must still carry this owner id.
-  if (!p || p.ownerId !== ownerId) return null;
+  if (!p || p.deleted === true || p.ownerId !== ownerId) return null;
   const phone = str(p.ownerPhone);
   return {
     ownerId, userId, propertyId,
@@ -55,7 +55,7 @@ export async function loadBundle(db: Db, ref: OwnerRef, month: string): Promise<
   const allowed = new Set<string>();
   tSnap.forEach((d) => {
     const t = d.data();
-    if (t.isRestricted === true) return;
+    if (t.isRestricted === true || t.deleted === true) return;
     const id = String(t.localId ?? t.id ?? d.id);
     allowed.add(id);
     tenants.push({ id, name: str(t.name) ?? "Tenant", phone: str(t.phone), unit: str(t.unitNumber), rentAmount: num(t.rentAmount), isActive: t.isActive !== false });
@@ -66,7 +66,7 @@ export async function loadBundle(db: Db, ref: OwnerRef, month: string): Promise<
   iSnap.forEach((d) => {
     const i = d.data();
     const tenantId = String(i.tenantId);
-    if (!allowed.has(tenantId) || !/^\d{4}-\d{2}$/.test(String(i.billingMonth))) return;
+    if (i.deleted === true || !allowed.has(tenantId) || !/^\d{4}-\d{2}$/.test(String(i.billingMonth))) return;
     const id = String(i.localId ?? i.id ?? d.id);
     invoiceDocIds.set(id, d.id);
     invoices.push({

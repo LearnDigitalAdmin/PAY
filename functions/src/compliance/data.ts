@@ -103,7 +103,7 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
   const year = month.slice(0, 4);
   const [uSnap, pSnap, syncedAt] = await Promise.all([user.get(), user.collection("properties").doc(o.propertyId).get(), loadSyncedAt(db, o.userId)]);
   const u = uSnap.data(), p = pSnap.data();
-  if (!u || !p) throw new CrError("CR_NOT_FOUND", "Property not found.");
+  if (!u || !p || p.deleted === true) throw new CrError("CR_NOT_FOUND", "Property not found.");
 
   const [tSnap, iSnap, trSnap, allTenants, yearInv] = await Promise.all([
     user.collection("tenants").where("propertyId", "==", pid).get(),
@@ -114,7 +114,7 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
   ]);
   if (tSnap.size > MAX_TENANTS) throw new CrError("CR_TOO_LARGE", "This property has too many tenants for one report.");
 
-  const tenants = tSnap.docs.filter((d) => d.data().isRestricted !== true).map((d) => {
+  const tenants = tSnap.docs.filter((d) => d.data().isRestricted !== true && d.data().deleted !== true).map((d) => {
     const t = d.data();
     return { id: String(t.localId ?? t.id ?? d.id), unit: strOrNull(t.unitNumber, 30), name: str(t.name) || "Tenant", rent: num(t.rentAmount), active: t.isActive !== false };
   });
@@ -122,7 +122,7 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
 
   // invoices that can carry a payment dated this year: billed from July of last year to December of this year
   const from = `${Number(year) - 1}-07`, to = `${year}-12`;
-  const docs = iSnap.docs.filter((d) => { const m = String(d.data().billingMonth); return m >= from && m <= to && allowed.has(String(d.data().tenantId)); });
+  const docs = iSnap.docs.filter((d) => { const m = String(d.data().billingMonth); return d.data().deleted !== true && m >= from && m <= to && allowed.has(String(d.data().tenantId)); });
   if (docs.length > MAX_INVOICES) throw new CrError("CR_TOO_LARGE", "This property has too many invoices for one report.");
   const invoices: ReportInput["invoices"] = [];
   for (let k = 0; k < docs.length; k += 10) {
@@ -144,8 +144,8 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
     for (const it of t.items) if (it && it.isDeductible === true) statementItems.push({ month: m, description: str(it.description, 120), amount: num(it.amount) });
   });
 
-  const roll = allTenants.docs.filter((d) => d.data().isActive !== false && d.data().isRestricted !== true).reduce((s, d) => s + num(d.data().rentAmount), 0) * 12;
-  const ytd = yearInv.docs.reduce((s, d) => s + Math.min(num(d.data().amountPaid), num(d.data().rentAmount)), 0);   // by billing month, rent first
+  const roll = allTenants.docs.filter((d) => d.data().isActive !== false && d.data().isRestricted !== true && d.data().deleted !== true).reduce((s, d) => s + num(d.data().rentAmount), 0) * 12;
+  const ytd = yearInv.docs.filter((d) => d.data().deleted !== true).reduce((s, d) => s + Math.min(num(d.data().amountPaid), num(d.data().rentAmount)), 0);   // by billing month, rent first
   const propsSnap = await user.collection("properties").get();
 
   const input: ReportInput = {

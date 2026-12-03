@@ -2658,7 +2658,7 @@ async function settleRentInvoice(agentId: string, invoiceId: string, reference: 
   const ref = db.collection("users").doc(agentId).collection("invoices").doc(invoiceId);
   return db.runTransaction(async (t) => {
     const snap = await t.get(ref);
-    if (!snap.exists) return null;
+    if (!snap.exists || snap.data()?.deleted === true) return null;
     const inv = snap.data() as Record<string, any>;
     const total = Number(inv.totalAmount) || 0;
     const refs: string[] = Array.isArray(inv.paystackRefs) ? inv.paystackRefs : [];

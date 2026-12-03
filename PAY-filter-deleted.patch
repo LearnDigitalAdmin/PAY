@@ -1,0 +1,215 @@
+diff --git a/functions/src/compliance/data.ts b/functions/src/compliance/data.ts
+index 46cf349..6c15946 100644
+--- a/functions/src/compliance/data.ts
++++ b/functions/src/compliance/data.ts
+@@ -103,7 +103,7 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
+   const year = month.slice(0, 4);
+   const [uSnap, pSnap, syncedAt] = await Promise.all([user.get(), user.collection("properties").doc(o.propertyId).get(), loadSyncedAt(db, o.userId)]);
+   const u = uSnap.data(), p = pSnap.data();
+-  if (!u || !p) throw new CrError("CR_NOT_FOUND", "Property not found.");
++  if (!u || !p || p.deleted === true) throw new CrError("CR_NOT_FOUND", "Property not found.");
+ 
+   const [tSnap, iSnap, trSnap, allTenants, yearInv] = await Promise.all([
+     user.collection("tenants").where("propertyId", "==", pid).get(),
+@@ -114,7 +114,7 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
+   ]);
+   if (tSnap.size > MAX_TENANTS) throw new CrError("CR_TOO_LARGE", "This property has too many tenants for one report.");
+ 
+-  const tenants = tSnap.docs.filter((d) => d.data().isRestricted !== true).map((d) => {
++  const tenants = tSnap.docs.filter((d) => d.data().isRestricted !== true && d.data().deleted !== true).map((d) => {
+     const t = d.data();
+     return { id: String(t.localId ?? t.id ?? d.id), unit: strOrNull(t.unitNumber, 30), name: str(t.name) || "Tenant", rent: num(t.rentAmount), active: t.isActive !== false };
+   });
+@@ -122,7 +122,7 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
+ 
+   // invoices that can carry a payment dated this year: billed from July of last year to December of this year
+   const from = `${Number(year) - 1}-07`, to = `${year}-12`;
+-  const docs = iSnap.docs.filter((d) => { const m = String(d.data().billingMonth); return m >= from && m <= to && allowed.has(String(d.data().tenantId)); });
++  const docs = iSnap.docs.filter((d) => { const m = String(d.data().billingMonth); return d.data().deleted !== true && m >= from && m <= to && allowed.has(String(d.data().tenantId)); });
+   if (docs.length > MAX_INVOICES) throw new CrError("CR_TOO_LARGE", "This property has too many invoices for one report.");
+   const invoices: ReportInput["invoices"] = [];
+   for (let k = 0; k < docs.length; k += 10) {
+@@ -144,8 +144,8 @@ export async function loadInputFromFirestore(db: Db, o: Owned, kind: ReportKind,
+     for (const it of t.items) if (it && it.isDeductible === true) statementItems.push({ month: m, description: str(it.description, 120), amount: num(it.amount) });
+   });
+ 
+-  const roll = allTenants.docs.filter((d) => d.data().isActive !== false && d.data().isRestricted !== true).reduce((s, d) => s + num(d.data().rentAmount), 0) * 12;
+-  const ytd = yearInv.docs.reduce((s, d) => s + Math.min(num(d.data().amountPaid), num(d.data().rentAmount)), 0);   // by billing month, rent first
++  const roll = allTenants.docs.filter((d) => d.data().isActive !== false && d.data().isRestricted !== true && d.data().deleted !== true).reduce((s, d) => s + num(d.data().rentAmount), 0) * 12;
++  const ytd = yearInv.docs.filter((d) => d.data().deleted !== true).reduce((s, d) => s + Math.min(num(d.data().amountPaid), num(d.data().rentAmount)), 0);   // by billing month, rent first
+   const propsSnap = await user.collection("properties").get();
+ 
+   const input: ReportInput = {
+diff --git a/functions/src/compliance/scheduler.ts b/functions/src/compliance/scheduler.ts
+index 3e8865c..40298e2 100644
+--- a/functions/src/compliance/scheduler.ts
++++ b/functions/src/compliance/scheduler.ts
+@@ -114,16 +114,16 @@ async function processLandlord(
+   const properties = await user.collection("properties").get();
+   let open = 0;
+   for (const p of properties.docs) {
+-    if (props[p.id]) continue;
++    if (props[p.id] || p.data().deleted === true) continue;
+     if (outOfTime() || out.generated >= MAX_REPORTS_PER_RUN) { open++; continue; }
+     const pid = idFilter(p.id);
+     const [tenants, invoices] = await Promise.all([
+       user.collection("tenants").where("propertyId", "==", pid).get(),
+       user.collection("invoices").where("propertyId", "==", pid).where("billingMonth", "==", ctx.target).get(),
+     ]);
+-    const active = tenants.docs.filter((t) => t.data().isActive !== false && t.data().isRestricted !== true).length;
++    const active = tenants.docs.filter((t) => t.data().isActive !== false && t.data().isRestricted !== true && t.data().deleted !== true).length;
+     if (active === 0) { await workRef.update({ [`props.${p.id}`]: "skipped_no_tenants" }); out.skipped++; continue; }
+-    const settled = rentSettled(invoices.docs.map((i) => ({ rentAmount: Number(i.data().rentAmount ?? 0), amountPaid: Number(i.data().amountPaid ?? 0) })), active);
++    const settled = rentSettled(invoices.docs.filter((i) => i.data().deleted !== true).map((i) => ({ rentAmount: Number(i.data().rentAmount ?? 0), amountPaid: Number(i.data().amountPaid ?? 0) })), active);
+     if (!dueForAuto(ctx.day, settled)) { open++; continue; }
+     if (invoices.empty) { await workRef.update({ [`props.${p.id}`]: "skipped_no_invoices" }); out.skipped++; continue; }
+ 
+diff --git a/functions/src/compliance/service.ts b/functions/src/compliance/service.ts
+index c5c3994..1828acf 100644
+--- a/functions/src/compliance/service.ts
++++ b/functions/src/compliance/service.ts
+@@ -276,7 +276,7 @@ export async function createPaidDeskOrder(deps: Deps, p: { uid: string; property
+ /** Desk quote step: is there anything to report on? (Before the agent's customer pays.) */
+ export async function deskPreview(deps: Deps, p: { uid: string; propertyId?: unknown; month?: unknown; kind?: unknown }) {
+   const props = await deps.db.collection("users").doc(p.uid).collection("properties").get();
+-  const properties = props.docs.map((d) => ({ id: d.id, name: String(d.data().name ?? "Property") }));
++  const properties = props.docs.filter((d) => d.data().deleted !== true).map((d) => ({ id: d.id, name: String(d.data().name ?? "Property") }));
+   if (!p.propertyId) return { properties, ready: false };
+   const kind = parseKind(p.kind ?? REPORT_KINDS[0]);
+   const month = isMonth(p.month) ? p.month : parseMonth(p.month, deps.now());
+diff --git a/functions/src/desk/rentBatch.ts b/functions/src/desk/rentBatch.ts
+index 1ab39a4..cfdf958 100644
+--- a/functions/src/desk/rentBatch.ts
++++ b/functions/src/desk/rentBatch.ts
+@@ -76,7 +76,7 @@ async function loadInvoices(deps: RentBatchDeps, uid: string, tenantId: string)
+   const keys: Array<string | number> = Number.isInteger(Number(tenantId)) && tenantId.trim() !== "" ? [Number(tenantId), tenantId] : [tenantId];
+   for (const k of keys) {
+     const q = await col.where("tenantId", "==", k).get();
+-    for (const d of q.docs) seen.set(d.id, d.data() as Record<string, unknown>);
++    for (const d of q.docs) if (d.data().deleted !== true) seen.set(d.id, d.data() as Record<string, unknown>);
+   }
+   return [...seen.entries()].map(([id, data]) => ({ id, data }));
+ }
+@@ -88,10 +88,12 @@ async function runTenant(deps: RentBatchDeps, b: BatchDoc, uid: string, tenantId
+     const tenantSnap = await deps.db().collection("users").doc(uid).collection("tenants").doc(tenantId).get();
+     if (!tenantSnap.exists) return fail("This tenant was not found on the landlord's account");
+     const t = tenantSnap.data() as Record<string, unknown>;
++    if (t.deleted === true) return fail("This tenant was deleted");
+     if (t.isActive === false) return fail("This tenant is no longer active");
+     if (t.isRestricted === true) return fail("This tenant is restricted");
+     if (t.propertyId !== undefined && t.propertyId !== null && String(t.propertyId) !== "") {
+       const p = await deps.db().collection("users").doc(uid).collection("properties").doc(String(t.propertyId)).get();
++      if (p.exists && (p.data() as Record<string, unknown>).deleted === true) return fail("This tenant's property was deleted");
+       if (p.exists && (p.data() as Record<string, unknown>).isRestricted === true) return fail("This tenant's property is restricted");
+     }
+     const phone = text(t.phone);
+diff --git a/functions/src/index.ts b/functions/src/index.ts
+index 3af7005..664e78a 100644
+--- a/functions/src/index.ts
++++ b/functions/src/index.ts
+@@ -2658,7 +2658,7 @@ async function settleRentInvoice(agentId: string, invoiceId: string, reference:
+   const ref = db.collection("users").doc(agentId).collection("invoices").doc(invoiceId);
+   return db.runTransaction(async (t) => {
+     const snap = await t.get(ref);
+-    if (!snap.exists) return null;
++    if (!snap.exists || snap.data()?.deleted === true) return null;
+     const inv = snap.data() as Record<string, any>;
+     const total = Number(inv.totalAmount) || 0;
+     const refs: string[] = Array.isArray(inv.paystackRefs) ? inv.paystackRefs : [];
+diff --git a/functions/src/landlordWatch/data.ts b/functions/src/landlordWatch/data.ts
+index 276f74d..bc352d9 100644
+--- a/functions/src/landlordWatch/data.ts
++++ b/functions/src/landlordWatch/data.ts
+@@ -25,7 +25,7 @@ export async function resolveOwner(db: Db, ownerId: string): Promise<OwnerRef |
+   const snap = await db.collection("users").doc(userId).collection("properties").doc(propertyId).get();
+   const p = snap.data();
+   // Defence in depth: the property document must still carry this owner id.
+-  if (!p || p.ownerId !== ownerId) return null;
++  if (!p || p.deleted === true || p.ownerId !== ownerId) return null;
+   const phone = str(p.ownerPhone);
+   return {
+     ownerId, userId, propertyId,
+@@ -55,7 +55,7 @@ export async function loadBundle(db: Db, ref: OwnerRef, month: string): Promise<
+   const allowed = new Set<string>();
+   tSnap.forEach((d) => {
+     const t = d.data();
+-    if (t.isRestricted === true) return;
++    if (t.isRestricted === true || t.deleted === true) return;
+     const id = String(t.localId ?? t.id ?? d.id);
+     allowed.add(id);
+     tenants.push({ id, name: str(t.name) ?? "Tenant", phone: str(t.phone), unit: str(t.unitNumber), rentAmount: num(t.rentAmount), isActive: t.isActive !== false });
+@@ -66,7 +66,7 @@ export async function loadBundle(db: Db, ref: OwnerRef, month: string): Promise<
+   iSnap.forEach((d) => {
+     const i = d.data();
+     const tenantId = String(i.tenantId);
+-    if (!allowed.has(tenantId) || !/^\d{4}-\d{2}$/.test(String(i.billingMonth))) return;
++    if (i.deleted === true || !allowed.has(tenantId) || !/^\d{4}-\d{2}$/.test(String(i.billingMonth))) return;
+     const id = String(i.localId ?? i.id ?? d.id);
+     invoiceDocIds.set(id, d.id);
+     invoices.push({
+diff --git a/functions/src/lmm/invoices.ts b/functions/src/lmm/invoices.ts
+index f35943d..b487508 100644
+--- a/functions/src/lmm/invoices.ts
++++ b/functions/src/lmm/invoices.ts
+@@ -15,8 +15,8 @@ export async function openInvoices(agentId: string, tenantId: string): Promise<O
+   let snap = await base.where("tenantId", "==", String(tenantId)).get();
+   if (snap.empty && /^[1-9]\d{0,14}$/.test(String(tenantId))) snap = await base.where("tenantId", "==", Number(tenantId)).get();
+   return snap.docs
+-    .map((d) => { const x = d.data(); return { id: d.id, billingMonth: String(x.billingMonth ?? ""), dueDate: String(x.dueDate ?? ""), isPaid: x.isPaid === true, total: Number(x.totalAmount) || 0, paid: Number(x.amountPaid) || 0 }; })
+-    .filter((x) => !x.isPaid && x.total - x.paid > 0.004)
++    .map((d) => { const x = d.data(); return { id: d.id, billingMonth: String(x.billingMonth ?? ""), dueDate: String(x.dueDate ?? ""), deleted: x.deleted === true, isPaid: x.isPaid === true, total: Number(x.totalAmount) || 0, paid: Number(x.amountPaid) || 0 }; })
++    .filter((x) => !x.deleted && !x.isPaid && x.total - x.paid > 0.004)
+     .map((x) => ({ id: x.id, billingMonth: x.billingMonth, dueDate: x.dueDate, outstandingMinor: Math.round((x.total - x.paid) * 100) }))
+     .sort((a, b) => (a.dueDate || a.billingMonth).localeCompare(b.dueDate || b.billingMonth) || a.id.localeCompare(b.id));
+ }
+@@ -28,6 +28,7 @@ export async function creditInvoice(agentId: string, invoiceId: string, referenc
+     const snap = await t.get(ref);
+     if (!snap.exists) return null;
+     const inv = snap.data() as Record<string, any>;
++    if (inv.deleted === true) return null;
+     const total = Number(inv.totalAmount) || 0;
+     const before = Number(inv.amountPaid) || 0;
+     const refs: string[] = Array.isArray(inv.paystackRefs) ? inv.paystackRefs : [];
+diff --git a/functions/src/lmm/plan.ts b/functions/src/lmm/plan.ts
+index 7abbd5e..4c9ce26 100644
+--- a/functions/src/lmm/plan.ts
++++ b/functions/src/lmm/plan.ts
+@@ -52,7 +52,7 @@ export async function recipientKind(agentId: string): Promise<PayoutKind | null>
+ 
+ async function loadTenant(agentId: string, tenantId: string) {
+   const snap = await db().collection("users").doc(agentId).collection("tenants").doc(tenantId).get();
+-  if (!snap.exists) throw new HttpsError("not-found", "Tenant not found");
++  if (!snap.exists || snap.data()?.deleted === true) throw new HttpsError("not-found", "Tenant not found");
+   const t = snap.data() as Record<string, any>;
+   return { name: String(t.name ?? ""), phone: String(t.phone ?? ""), rentMinor: Math.max(0, Math.round((Number(t.rentAmount) || 0) * 100)), active: t.isActive !== false };
+ }
+diff --git a/src/Firebase.tsx b/src/Firebase.tsx
+index 9c67dca..0563f6d 100644
+--- a/src/Firebase.tsx
++++ b/src/Firebase.tsx
+@@ -275,7 +275,8 @@ export class TenantService {
+         return [];
+       }
+ 
+-      const tenantDoc = querySnapshot.docs[0];
++      const tenantDoc = querySnapshot.docs.find((d) => d.data().deleted !== true);
++      if (!tenantDoc) return [];
+       const tenantPath = tenantDoc.ref.path;
+       const userId = tenantPath.split('/')[1];
+ 
+@@ -288,6 +289,7 @@ export class TenantService {
+       const invoicesSnapshot = await getDocs(invoicesQuery);
+       
+       for (const doc of invoicesSnapshot.docs) {
++        if (doc.data().deleted === true) continue;
+         const data = doc.data();
+         invoices.push({
+           id: doc.id,
+@@ -524,6 +526,7 @@ export class AgentService {
+       
+       for (const docSnapshot of snapshot.docs) {
+         const data = docSnapshot.data();
++        if (data.deleted === true) continue;
+         
+         let tenantName = 'Unknown';
+         try {

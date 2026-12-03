@@ -15,8 +15,8 @@ export async function openInvoices(agentId: string, tenantId: string): Promise<O
   let snap = await base.where("tenantId", "==", String(tenantId)).get();
   if (snap.empty && /^[1-9]\d{0,14}$/.test(String(tenantId))) snap = await base.where("tenantId", "==", Number(tenantId)).get();
   return snap.docs
-    .map((d) => { const x = d.data(); return { id: d.id, billingMonth: String(x.billingMonth ?? ""), dueDate: String(x.dueDate ?? ""), isPaid: x.isPaid === true, total: Number(x.totalAmount) || 0, paid: Number(x.amountPaid) || 0 }; })
-    .filter((x) => !x.isPaid && x.total - x.paid > 0.004)
+    .map((d) => { const x = d.data(); return { id: d.id, billingMonth: String(x.billingMonth ?? ""), dueDate: String(x.dueDate ?? ""), deleted: x.deleted === true, isPaid: x.isPaid === true, total: Number(x.totalAmount) || 0, paid: Number(x.amountPaid) || 0 }; })
+    .filter((x) => !x.deleted && !x.isPaid && x.total - x.paid > 0.004)
     .map((x) => ({ id: x.id, billingMonth: x.billingMonth, dueDate: x.dueDate, outstandingMinor: Math.round((x.total - x.paid) * 100) }))
     .sort((a, b) => (a.dueDate || a.billingMonth).localeCompare(b.dueDate || b.billingMonth) || a.id.localeCompare(b.id));
 }
@@ -28,6 +28,7 @@ export async function creditInvoice(agentId: string, invoiceId: string, referenc
     const snap = await t.get(ref);
     if (!snap.exists) return null;
     const inv = snap.data() as Record<string, any>;
+    if (inv.deleted === true) return null;
     const total = Number(inv.totalAmount) || 0;
     const before = Number(inv.amountPaid) || 0;
     const refs: string[] = Array.isArray(inv.paystackRefs) ? inv.paystackRefs : [];

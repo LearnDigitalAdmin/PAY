@@ -76,7 +76,7 @@ async function loadInvoices(deps: RentBatchDeps, uid: string, tenantId: string) 
   const keys: Array<string | number> = Number.isInteger(Number(tenantId)) && tenantId.trim() !== "" ? [Number(tenantId), tenantId] : [tenantId];
   for (const k of keys) {
     const q = await col.where("tenantId", "==", k).get();
-    for (const d of q.docs) seen.set(d.id, d.data() as Record<string, unknown>);
+    for (const d of q.docs) if (d.data().deleted !== true) seen.set(d.id, d.data() as Record<string, unknown>);
   }
   return [...seen.entries()].map(([id, data]) => ({ id, data }));
 }
@@ -88,10 +88,12 @@ async function runTenant(deps: RentBatchDeps, b: BatchDoc, uid: string, tenantId
     const tenantSnap = await deps.db().collection("users").doc(uid).collection("tenants").doc(tenantId).get();
     if (!tenantSnap.exists) return fail("This tenant was not found on the landlord's account");
     const t = tenantSnap.data() as Record<string, unknown>;
+    if (t.deleted === true) return fail("This tenant was deleted");
     if (t.isActive === false) return fail("This tenant is no longer active");
     if (t.isRestricted === true) return fail("This tenant is restricted");
     if (t.propertyId !== undefined && t.propertyId !== null && String(t.propertyId) !== "") {
       const p = await deps.db().collection("users").doc(uid).collection("properties").doc(String(t.propertyId)).get();
+      if (p.exists && (p.data() as Record<string, unknown>).deleted === true) return fail("This tenant's property was deleted");
       if (p.exists && (p.data() as Record<string, unknown>).isRestricted === true) return fail("This tenant's property is restricted");
     }
     const phone = text(t.phone);

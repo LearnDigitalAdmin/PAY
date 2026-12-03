@@ -276,7 +276,7 @@ export async function createPaidDeskOrder(deps: Deps, p: { uid: string; property
 /** Desk quote step: is there anything to report on? (Before the agent's customer pays.) */
 export async function deskPreview(deps: Deps, p: { uid: string; propertyId?: unknown; month?: unknown; kind?: unknown }) {
   const props = await deps.db.collection("users").doc(p.uid).collection("properties").get();
-  const properties = props.docs.map((d) => ({ id: d.id, name: String(d.data().name ?? "Property") }));
+  const properties = props.docs.filter((d) => d.data().deleted !== true).map((d) => ({ id: d.id, name: String(d.data().name ?? "Property") }));
   if (!p.propertyId) return { properties, ready: false };
   const kind = parseKind(p.kind ?? REPORT_KINDS[0]);
   const month = isMonth(p.month) ? p.month : parseMonth(p.month, deps.now());

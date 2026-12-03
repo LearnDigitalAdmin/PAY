@@ -52,7 +52,7 @@ export async function recipientKind(agentId: string): Promise<PayoutKind | null>
 
 async function loadTenant(agentId: string, tenantId: string) {
   const snap = await db().collection("users").doc(agentId).collection("tenants").doc(tenantId).get();
-  if (!snap.exists) throw new HttpsError("not-found", "Tenant not found");
+  if (!snap.exists || snap.data()?.deleted === true) throw new HttpsError("not-found", "Tenant not found");
   const t = snap.data() as Record<string, any>;
   return { name: String(t.name ?? ""), phone: String(t.phone ?? ""), rentMinor: Math.max(0, Math.round((Number(t.rentAmount) || 0) * 100)), active: t.isActive !== false };
 }

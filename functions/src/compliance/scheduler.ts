@@ -114,16 +114,16 @@ async function processLandlord(
   const properties = await user.collection("properties").get();
   let open = 0;
   for (const p of properties.docs) {
-    if (props[p.id]) continue;
+    if (props[p.id] || p.data().deleted === true) continue;
     if (outOfTime() || out.generated >= MAX_REPORTS_PER_RUN) { open++; continue; }
     const pid = idFilter(p.id);
     const [tenants, invoices] = await Promise.all([
       user.collection("tenants").where("propertyId", "==", pid).get(),
       user.collection("invoices").where("propertyId", "==", pid).where("billingMonth", "==", ctx.target).get(),
     ]);
-    const active = tenants.docs.filter((t) => t.data().isActive !== false && t.data().isRestricted !== true).length;
+    const active = tenants.docs.filter((t) => t.data().isActive !== false && t.data().isRestricted !== true && t.data().deleted !== true).length;
     if (active === 0) { await workRef.update({ [`props.${p.id}`]: "skipped_no_tenants" }); out.skipped++; continue; }
-    const settled = rentSettled(invoices.docs.map((i) => ({ rentAmount: Number(i.data().rentAmount ?? 0), amountPaid: Number(i.data().amountPaid ?? 0) })), active);
+    const settled = rentSettled(invoices.docs.filter((i) => i.data().deleted !== true).map((i) => ({ rentAmount: Number(i.data().rentAmount ?? 0), amountPaid: Number(i.data().amountPaid ?? 0) })), active);
     if (!dueForAuto(ctx.day, settled)) { open++; continue; }
     if (invoices.empty) { await workRef.update({ [`props.${p.id}`]: "skipped_no_invoices" }); out.skipped++; continue; }
 

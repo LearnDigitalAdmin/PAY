@@ -275,7 +275,8 @@ export class TenantService {
         return [];
       }
 
-      const tenantDoc = querySnapshot.docs[0];
+      const tenantDoc = querySnapshot.docs.find((d) => d.data().deleted !== true);
+      if (!tenantDoc) return [];
       const tenantPath = tenantDoc.ref.path;
       const userId = tenantPath.split('/')[1];
 
@@ -288,6 +289,7 @@ export class TenantService {
       const invoicesSnapshot = await getDocs(invoicesQuery);
       
       for (const doc of invoicesSnapshot.docs) {
+        if (doc.data().deleted === true) continue;
         const data = doc.data();
         invoices.push({
           id: doc.id,
@@ -524,6 +526,7 @@ export class AgentService {
       
       for (const docSnapshot of snapshot.docs) {
         const data = docSnapshot.data();
+        if (data.deleted === true) continue;
         
         let tenantName = 'Unknown';
         try {
