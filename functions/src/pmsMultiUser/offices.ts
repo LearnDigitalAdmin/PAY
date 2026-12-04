@@ -4,7 +4,7 @@ import { HttpsError, onCall } from "firebase-functions/v2/https";
 import { BUNDLE_SECRETS } from "../secretsBundle";
 import { REGION, plotDb } from "../mychama/config";
 import { auditEntry } from "./audit";
-import { actorRef, requireRole, resolveActor } from "./authz";
+import { actorRef, requireRole, resolveActor, type Actor } from "./authz";
 import { memberClaims, writeClaims } from "./claims";
 import { buildMember, memberUserDoc, prepareIdentity, recountMembers, sendInvite, validatePay, validatePerson, type PayInput, type Person } from "./members";
 import { nowIso, ownerAuthUid } from "./notify";
@@ -19,8 +19,13 @@ export const pmsCreateOffice = onCall({ region: REGION, memory: "512MiB", timeou
     const db = plotDb();
     const a = await resolveActor(db, req.auth);
     requireRole(a, "owner");
+    return createOfficeCore(db, a, req.data);
+  });
+
+/** The whole of pmsCreateOffice behind an already-resolved owner Actor, so Desk (via pmsDeskAdmin) runs the very same checks, plan limits and transaction. */
+export async function createOfficeCore(db: admin.firestore.Firestore, a: Actor, data: unknown): Promise<{ officeId: string; adminUid: string }> {
     if (a.root.accountType !== "agency") throw new HttpsError("failed-precondition", "not-agency");
-    const d = (req.data ?? {}) as { name?: string; code?: string; admin?: { person?: Person; existingUid?: string; confirmLinkExisting?: boolean; pay?: PayInput } };
+    const d = (data ?? {}) as { name?: string; code?: string; admin?: { person?: Person; existingUid?: string; confirmLinkExisting?: boolean; pay?: PayInput } };
     if (!d.admin || !d.admin.person) throw new HttpsError("failed-precondition", "admin-required");   // an office without an admin is impossible
     const name = String(d.name ?? "").trim(), code = String(d.code ?? "").trim().toUpperCase();
     if (name.length < 2 || name.length > 80) throw new HttpsError("invalid-argument", "name");
@@ -71,7 +76,7 @@ export const pmsCreateOffice = onCall({ region: REGION, memory: "512MiB", timeou
     await sendInvite(db, a, { role: "office_admin", officeId, person }, prep, m.uid);
     await db.doc(`users/${a.rootId}`).set({ multiUser: true, memberCounts: await recountMembers(db, a.rootId) }, { merge: true });
     return { officeId, adminUid: m.uid };
-  });
+}
 
 export const pmsSetOfficePaystack = onCall({ region: REGION, memory: "256MiB", timeoutSeconds: 30, maxInstances: 5, cors: true },
   async (req): Promise<{ ok: true }> => {

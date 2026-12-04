@@ -53,7 +53,7 @@ export * from "./pmsMultiUser";
 export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, jobLmmDailySweep } from "./lmm";
 export * from "./lmmx";
 import { getDeskConfig } from "./desk/config";
-import { conveniencePctForTier } from "./desk/rentFees";
+import { accountConveniencePct } from "./desk/rentFees";
 import { initiateRentCharge } from "./desk/rentCharge";
 import { runRentBatch } from "./desk/rentBatch";
 export { deskSmsCommission } from "./deskSmsEndpoint";
@@ -1380,7 +1380,7 @@ export const setupAccount = onCall({
     // The subaccount's percentage_charge is a FALLBACK only: rent charges use a flat split (rentCharge.ts), which ignores it.
     // It is set from the same single fee table as every real charge (rentFees.ts: the plan's platform fee), so a path that
     // ever used it would still charge the published rate. Unknown tiers pay the default 0.75%.
-    const commissionRate = conveniencePctForTier(userTier);
+    const commissionRate = accountConveniencePct({ tier: userTier, customPlatformPct: userData?.customPlatformPct });
 
     console.log(`Setting up account for user ${userId} with tier ${userTier} at ${commissionRate}%`);
 

@@ -51,7 +51,7 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
   // The landlord (PAY/PMS call the landlord `agent`: users/{uid}); paymentInfo.accountId = the landlord's rent subaccount.
   const landlordDoc = await db.collection("users").doc(agentId).get();
   if (!landlordDoc.exists) throw new HttpsError("not-found", "Agent not found in database");
-  const landlord = landlordDoc.data() as { paymentInfo?: { accountId?: string }; tier?: string; landlordCode?: string };
+  const landlord = landlordDoc.data() as { paymentInfo?: { accountId?: string }; tier?: string; landlordCode?: string; customPlatformPct?: number };
   // Multi-user: the property's office may settle to its OWN Paystack account (office `own`), otherwise to the account root.
   const invoiceProperty = (await db.doc(`users/${agentId}/invoices/${invoiceId}`).get()).data()?.propertyId ?? null;
   let settlement: SettlementAccount;
@@ -74,7 +74,7 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
   }
 
   const cfg = await getDeskConfig();
-  const fees = rentFees(rentMinor, landlord.tier);   // the platform cut follows the landlord's plan
+  const fees = rentFees(rentMinor, landlord.tier, landlord.customPlatformPct);   // the platform cut follows the landlord's plan
   // An owning desk earns rentDeskSharePct of the (plan-based) convenience fee (a flat amount, paid out by the split).
   const agentMinor = ownerDesk ? Math.floor((fees.convenienceMinor * toBps(cfg.rentDeskSharePct)) / 10000) : 0;
   const subs: FlatSub[] = [{ subaccount: landlordSub, amountMinor: fees.netPayoutMinor }];

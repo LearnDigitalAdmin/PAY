@@ -50,6 +50,17 @@ export function conveniencePctForTier(tier: unknown): number {
   return Object.prototype.hasOwnProperty.call(CONVENIENCE_PCT_BY_TIER, key) ? CONVENIENCE_PCT_BY_TIER[key] : DEFAULT_CONVENIENCE_PCT;
 }
 
+/**
+ * Negotiated fee cut. Only a `custom` plan can carry one (users/{uid}.customPlatformPct, server-written by the top desk,
+ * 0-5%, 2 dp). Anything else, or an invalid value, falls back to the tier table so a stale or corrupt field never prices a charge.
+ */
+export function accountConveniencePct(acct: { tier?: unknown; customPlatformPct?: unknown }): number {
+  const pct = acct.customPlatformPct;
+  if (typeof acct.tier === "string" && acct.tier.trim().toLowerCase() === "custom" && typeof pct === "number"
+    && Number.isFinite(pct) && pct >= 0 && pct <= 5 && Math.round(pct * 100) === pct * 100) return pct;
+  return conveniencePctForTier(acct.tier);
+}
+
 export interface RentFees {
   rentMinor: number;
   tenantFeeMinor: number;          // paid by the tenant, on top of the rent
@@ -66,13 +77,13 @@ export interface RentFees {
 }
 
 /** `tier` = the account holder's plan. Pass it on every real charge; omitted (tests, tools) means the enterprise 0.15%. */
-export function rentFees(rentMinor: number, tier?: unknown): RentFees {
+export function rentFees(rentMinor: number, tier?: unknown, customPct?: unknown): RentFees {
   if (!Number.isSafeInteger(rentMinor) || rentMinor <= 0) throw new RangeError("rent must be a positive integer minor unit");
   const R = RENT_FEE_RULES;
   const tenantFeeMinor = Math.min(pctHalfUp(rentMinor, R.tenantPct), R.tenantCapMinor);
   const paystackEstimateMinor = Math.min(pctHalfUp(rentMinor, R.paystackPct), R.paystackCapMinor);
   const landlordPaystackMinor = Math.max(0, paystackEstimateMinor - tenantFeeMinor);
-  const conveniencePct = tier === undefined ? R.conveniencePct : conveniencePctForTier(tier);
+  const conveniencePct = tier === undefined ? R.conveniencePct : accountConveniencePct({ tier, customPlatformPct: customPct });
   const convenienceMinor = pctHalfUp(rentMinor, conveniencePct);
   const deductionsMinor = landlordPaystackMinor + convenienceMinor;
   return {

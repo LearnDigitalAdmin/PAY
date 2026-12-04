@@ -7,4 +7,5 @@ export { pmsLeaseIds, pmsInitCounters } from "./leases";
 export { pmsResolveConflict } from "./conflicts";
 export { pmsDecideMoveOut } from "./moveOut";
 export { pmsRefreshClaims } from "./session";
+export { pmsDeskAdmin } from "./deskAdmin";
 export { jobPmsConflictNag, jobPmsSalaryAccrual, jobPmsRollup, jobPmsStaleInvites } from "./jobs";

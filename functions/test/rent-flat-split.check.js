@@ -42,7 +42,7 @@ ok("the legacy rent-take table, its KES 250 cap path and ./desk/rent are gone fr
 });
 ok("setupAccount's subaccount percentage comes from the same table (fallback only)", () => {
   const t = src("index.ts");
-  assert.ok(/const commissionRate = conveniencePctForTier\(userTier\);/.test(t));
+  assert.ok(/const commissionRate = accountConveniencePct\(\{ tier: userTier, customPlatformPct: userData\?\.customPlatformPct \}\);/.test(t));
   assert.ok(/percentage_charge: commissionRate/.test(t));
 });
 ok("a rent charge is always a flat split: split_code set, no subaccount or percentage on the charge itself", () => {

@@ -146,7 +146,12 @@ export const pmsCreateMember = onCall({ region: REGION, memory: "512MiB", timeou
   async (req): Promise<{ uid: string; linked: boolean; collection: MemberCollection; inviteSent?: boolean }> => {
     const db = plotDb();
     const a = await resolveActor(db, req.auth);
-    const d = (req.data ?? {}) as Record<string, any>;
+    return createMemberCore(db, a, req.data);
+  });
+
+/** The whole of pmsCreateMember behind an already-resolved Actor (shared with Desk's pmsDeskAdmin). */
+export async function createMemberCore(db: admin.firestore.Firestore, a: Actor, data: unknown): Promise<{ uid: string; linked: boolean; collection: MemberCollection; inviteSent?: boolean }> {
+    const d = (data ?? {}) as Record<string, any>;
     const role = d.role as MemberRole;
     if (!["manager", "caretaker", "office_admin", "agent", "accountant"].includes(role)) throw new HttpsError("invalid-argument", "role");
     const accountType = a.root.accountType === "agency" ? "agency" : "landlord";
@@ -186,7 +191,7 @@ export const pmsCreateMember = onCall({ region: REGION, memory: "512MiB", timeou
       await startAssign(db, a, res.member.uid, d.assignedPropertyIds.map(Number), "add");
     }
     return { uid: res.member.uid, linked: prep.linked, collection: res.collection, inviteSent: res.inviteSent };
-  });
+}
 
 async function loadTarget(db: admin.firestore.Firestore, a: Actor, uid: string): Promise<{ member: PmsMember; collection: MemberCollection }> {
   const f = await findMemberDoc(db, uid);
