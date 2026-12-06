@@ -19,6 +19,13 @@ import {
   X
 } from 'lucide-react';
 import { AuthService, db, TenantService, type Invoice, type Payment } from './Firebase';
+
+/** Payment history for every row this person holds (own ID plus the row ID of each extra unit / organisation), merged. */
+async function loadAllPayments(invoices: Invoice[], idNumber: string | number, agentUserId?: string): Promise<Payment[]> {
+  const keys = [...new Set([String(idNumber), ...invoices.map((i) => String(i.tenantId))])];
+  const lists = await Promise.all(keys.map((k) => TenantService.getPaymentHistory(k, agentUserId).catch(() => [] as Payment[])));
+  return lists.flat();
+}
 import PaymentModal from './PaymentModal';
 import BrandLogo from './theme/BrandLogo';
 import ChamaSection from './mychama/ChamaSection';
@@ -97,7 +104,7 @@ const TenantView: React.FC = () => {
         setInvoices(fetchedInvoices);
 
         const agentUserId = fetchedInvoices.length > 0 ? fetchedInvoices[0].agentUserId : undefined;
-        const fetchedPayments = await TenantService.getPaymentHistory(tenant.idNumber, agentUserId);
+        const fetchedPayments = await loadAllPayments(fetchedInvoices, tenant.idNumber, agentUserId);
         setPayments(fetchedPayments);
         
       } catch (err: any) {
@@ -131,7 +138,7 @@ const TenantView: React.FC = () => {
       setInvoices(fetchedInvoices);
       
       const agentUserId = fetchedInvoices.length > 0 ? fetchedInvoices[0].agentUserId : undefined;
-      const fetchedPayments = await TenantService.getPaymentHistory(tenantData.idNumber, agentUserId);
+      const fetchedPayments = await loadAllPayments(fetchedInvoices, tenantData.idNumber, agentUserId);
       setPayments(fetchedPayments);
       
       // Refresh screening data after payment
@@ -362,7 +369,10 @@ const TenantView: React.FC = () => {
 
         {/* Lipa Mdogo Mdogo: pay rent a little at a time (shown while something is owed) */}
         {(() => {
-          const open = invoices.find((inv) => !inv.isPaid);
+          const openAll = invoices.filter((inv) => !inv.isPaid);
+          const open = openAll[0];
+          // Lipa Mdogo Mdogo is set up per landlord: with open invoices from several organisations it would be ambiguous, so it is offered only when there is one.
+          if (open && new Set(openAll.map((inv) => inv.agentUserId)).size > 1) return null;
           return open ? <LipaMosMos agentId={open.agentUserId} tenantId={open.tenantId} phone={tenantData?.phone || ''} onPaid={handlePaymentSuccess} /> : null;
         })()}
 
@@ -421,6 +431,11 @@ const TenantView: React.FC = () => {
                             <h3 className="font-semibold text-gray-900">
                               Invoice #{invoice.localId}
                             </h3>
+                            {(invoice.propertyName || invoice.unitNumber) && (
+                              <span className="text-xs font-medium text-gray-500">
+                                {[invoice.propertyName, invoice.unitNumber].filter(Boolean).join(' · ')}
+                              </span>
+                            )}
                             <span
                               className={`px-2 py-1 text-xs font-semibold rounded-full ${
                                 invoice.isPaid

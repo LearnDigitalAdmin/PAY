@@ -22,7 +22,9 @@ import {
   serverTimestamp,
   onSnapshot,
   Timestamp,
-  type Unsubscribe
+  type Unsubscribe,
+  type QueryDocumentSnapshot,
+  type DocumentData,
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 
@@ -101,6 +103,7 @@ export interface Invoice {
   paidDate?: string;
   tenantName?: string;
   propertyName?: string;
+  unitNumber?: string; // the unit this invoice is for (a tenant can hold several units, offices or organisations)
 }
 
 export interface Payment {
@@ -269,55 +272,61 @@ export class TenantService {
       // Text first (new data); numeric only if it round-trips exactly (legacy rows such as 12344321), never for leading zeros.
       const variants: (string | number)[] = [idStr];
       if (/^[1-9]\d{0,14}$/.test(idStr)) variants.push(Number(idStr));
-      let querySnapshot = await getDocs(query(collectionGroup(db, 'tenants'), where('localId', 'in', variants)));
-      
-      if (querySnapshot.empty) {
-        return [];
+      // Every roster row for this ID: its own row (localId) and the extra-unit rows PMS files under the same person (holderId),
+      // in every organisation. A tenant with several units / offices / organisations sees all of them.
+      const [own, extra] = await Promise.all([
+        getDocs(query(collectionGroup(db, 'tenants'), where('localId', 'in', variants))),
+        getDocs(query(collectionGroup(db, 'tenants'), where('holderId', 'in', variants))).catch(() => null), // index may not be deployed yet: fall back to own rows
+      ]);
+      const rows = new Map<string, QueryDocumentSnapshot<DocumentData>>();
+      [...own.docs, ...(extra ? extra.docs : [])].forEach((d) => { if (d.data().deleted !== true) rows.set(d.ref.path, d); });
+      if (rows.size === 0) return [];
+
+      const byRoot = new Map<string, QueryDocumentSnapshot<DocumentData>[]>();
+      rows.forEach((d) => { const root = d.ref.path.split('/')[1]; byRoot.set(root, [...(byRoot.get(root) ?? []), d]); });
+
+      for (const [userId, rootRows] of byRoot) {
+        const ids = new Set<string | number>(variants);
+        rootRows.forEach((r) => { const l = r.data().localId; if (l != null) ids.add(l); });
+        const invoicesSnapshot = await getDocs(query(
+          collection(db, 'users', userId, 'invoices'),
+          where('tenantId', 'in', [...ids].slice(0, 30)),
+          orderBy('dueDate', 'desc')
+        ));
+        for (const doc of invoicesSnapshot.docs) {
+          if (doc.data().deleted === true) continue;
+          const data = doc.data();
+          const row = rootRows.find((r) => String(r.data().localId) === String(data.tenantId)) ?? rootRows[0];
+          invoices.push({
+            id: doc.id,
+            localId: data.localId,
+            tenantId: data.tenantId,
+            propertyId: data.propertyId,
+            agentUserId: userId,
+            billingMonth: data.billingMonth,
+            rentAmount: data.rentAmount,
+            waterCurrentReading: data.waterCurrentReading || 0,
+            waterPreviousReading: data.waterPreviousReading || 0,
+            waterStandingFee: data.waterStandingFee || 0,
+            waterUnitPrice: data.waterUnitPrice || 0,
+            powerCurrentReading: data.powerCurrentReading || 0,
+            powerPreviousReading: data.powerPreviousReading || 0,
+            powerUnitPrice: data.powerUnitPrice || 0,
+            otherCharges: data.otherCharges || 0,
+            otherChargesDescription: data.otherChargesDescription || '',
+            totalAmount: data.totalAmount,
+            amountPaid: data.amountPaid || 0,
+            arrears: data.arrears || 0,
+            dueDate: data.dueDate,
+            isPaid: data.isPaid || false,
+            paidDate: data.paidDate,
+            tenantName: row.data()?.name,
+            propertyName: data.propertyName || row.data()?.propertyName,
+            unitNumber: row.data()?.unitNumber || row.data()?.unit_number || undefined,
+          });
+        }
       }
-
-      const tenantDoc = querySnapshot.docs.find((d) => d.data().deleted !== true);
-      if (!tenantDoc) return [];
-      const tenantPath = tenantDoc.ref.path;
-      const userId = tenantPath.split('/')[1];
-
-      const invoicesQuery = query(
-        collection(db, 'users', userId, 'invoices'),
-        where('tenantId', 'in', variants),
-        orderBy('dueDate', 'desc')
-      );
-
-      const invoicesSnapshot = await getDocs(invoicesQuery);
-      
-      for (const doc of invoicesSnapshot.docs) {
-        if (doc.data().deleted === true) continue;
-        const data = doc.data();
-        invoices.push({
-          id: doc.id,
-          localId: data.localId,
-          tenantId: data.tenantId,
-          propertyId: data.propertyId,
-          agentUserId: userId,
-          billingMonth: data.billingMonth,
-          rentAmount: data.rentAmount,
-          waterCurrentReading: data.waterCurrentReading || 0,
-          waterPreviousReading: data.waterPreviousReading || 0,
-          waterStandingFee: data.waterStandingFee || 0,
-          waterUnitPrice: data.waterUnitPrice || 0,
-          powerCurrentReading: data.powerCurrentReading || 0,
-          powerPreviousReading: data.powerPreviousReading || 0,
-          powerUnitPrice: data.powerUnitPrice || 0,
-          otherCharges: data.otherCharges || 0,
-          otherChargesDescription: data.otherChargesDescription || '',
-          totalAmount: data.totalAmount,
-          amountPaid: data.amountPaid || 0,
-          arrears: data.arrears || 0,
-          dueDate: data.dueDate,
-          isPaid: data.isPaid || false,
-          paidDate: data.paidDate,
-          tenantName: tenantDoc.data()?.name,
-          propertyName: data.propertyName
-        });
-      }
+      invoices.sort((x, y) => String(y.dueDate ?? '').localeCompare(String(x.dueDate ?? '')));
 
       return invoices;
     } catch (error) {

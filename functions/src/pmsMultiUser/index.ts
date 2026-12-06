@@ -6,6 +6,7 @@ export { pmsCreateOffice, pmsSetOfficePaystack, pmsConvertToAgency } from "./off
 export { pmsLeaseIds, pmsInitCounters } from "./leases";
 export { pmsResolveConflict } from "./conflicts";
 export { pmsDecideMoveOut } from "./moveOut";
+export { pmsTenantTransfer } from "./tenantTransfer";
 export { pmsRefreshClaims } from "./session";
 export { pmsDeskAdmin } from "./deskAdmin";
 export { jobPmsConflictNag, jobPmsSalaryAccrual, jobPmsRollup, jobPmsStaleInvites } from "./jobs";
