@@ -1,0 +1,491 @@
+diff --git a/firebase.json b/firebase.json
+index a2992ae..5d08c52 100644
+--- a/firebase.json
++++ b/firebase.json
+@@ -9,6 +9,13 @@
+         "**/node_modules/**"
+       ],
+       "rewrites": [
++        {
++          "source": "/l/**",
++          "function": {
++            "functionId": "leaseLink",
++            "region": "us-central1"
++          }
++        },
+         {
+           "source": "**",
+           "destination": "/index.html"
+diff --git a/functions/src/index.ts b/functions/src/index.ts
+index e10e46a..71bca76 100644
+--- a/functions/src/index.ts
++++ b/functions/src/index.ts
+@@ -50,6 +50,7 @@ import { sendHpSms } from "./hpSms";
+ import { authorizeSetupAccount } from "./pmsMultiUser/setupAuth";
+ import { gatePaystackRent } from "./pmsMultiUser/paystackRent";
+ export * from "./pmsMultiUser";
++export { pmsLease, payLease, leaseLink, jobLeaseReminders } from "./lease";
+ export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, jobLmmDailySweep } from "./lmm";
+ export * from "./lmmx";
+ import { getDeskConfig } from "./desk/config";
+diff --git a/functions/src/lease/index.ts b/functions/src/lease/index.ts
+new file mode 100644
+index 0000000..afb51bd
+--- /dev/null
++++ b/functions/src/lease/index.ts
+@@ -0,0 +1,303 @@
++// Lease management (tenancy agreements). PMS generates the PDF on the device (pdf-lib, offline, free) and sends the bytes here;
++// this file owns the record, the short link, SMS, expiry/reminders and the tenant's requests.
++//   pmsLease   (staff)   save | issue | list | get | extend | renew | terminate | requests | decide
++//   payLease   (tenant)  mine | request(renew|extend|moveout)   - identified by the verified phone on the OTP sign-in
++//   leaseLink  (public)  pay.samuhia.co.ke/l/<code>  -> streams the PDF (hosting rewrite, us-central1)
++//   jobLeaseReminders    daily 08:00 Nairobi: expire + SMS tenant and agent/landlord at 60 / 30 / 7 days
++// Collections (top level, admin-only; no client rules needed): pmsLeases, pmsLeaseRequests, leaseLinks.
++import * as admin from "firebase-admin";
++import { randomInt } from "crypto";
++import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
++import { onTaskDispatched } from "firebase-functions/v2/tasks";
++import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
++import { JOB_QUEUE } from "../scheduler/jobOptions";
++import { BUNDLE_SECRETS } from "../secretsBundle";
++import { auditEntry } from "../pmsMultiUser/audit";
++import { actorRef, forbidden, requireRole, resolveActor, str, type Actor } from "../pmsMultiUser/authz";
++import { notifyOnce, nowIso, ownerAuthUid, phoneOf, refundTokens, reserveTokens, sendSms } from "../pmsMultiUser/notify";
++import { HO_OFFICE_ID } from "../pmsMultiUser/types";
++
++const LEASES = "pmsLeases", REQUESTS = "pmsLeaseRequests", LINKS = "leaseLinks";
++const LINK_BASE = (process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l").replace(/\/+$/, "");
++const PAY_URL = process.env.PAY_APP_URL || "https://pay.samuhia.co.ke";
++export const REMINDER_DAYS = [60, 30, 7];
++const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
++const DATE = /^\d{4}-\d{2}-\d{2}$/;
++const STAFF = ["owner", "office_admin", "manager", "agent"] as const;
++
++// ---- pure helpers (unit-testable) -----------------------------------------------------------------------------------------
++export const todayNairobi = (ms = Date.now()): string => new Date(ms + 3 * 3600e3).toISOString().slice(0, 10);
++export const daysUntil = (end: string, today = todayNairobi()): number => Math.round((Date.parse(end) - Date.parse(today)) / 864e5);
++export function addMonths(d: string, n: number): string {
++  const t = new Date(d + "T00:00:00Z"); const day = t.getUTCDate();
++  t.setUTCDate(1); t.setUTCMonth(t.getUTCMonth() + n);
++  const last = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).getUTCDate();
++  t.setUTCDate(Math.min(day, last)); return t.toISOString().slice(0, 10);
++}
++export const addDays = (d: string, n: number): string => new Date(Date.parse(d) + n * 864e5).toISOString().slice(0, 10);
++/** Smallest reminder threshold the lease has reached and not yet had, or null. Marks every threshold >= days as done. */
++export function dueReminder(days: number, sent: number[]): { send: number | null; sentAll: number[] } {
++  const reached = REMINDER_DAYS.filter((t) => days <= t);
++  const fresh = reached.filter((t) => !sent.includes(t));
++  return { send: fresh.length ? Math.min(...fresh) : null, sentAll: [...new Set([...sent, ...reached])].sort((a, b) => b - a) };
++}
++const smsCredits = (m: string): number => Math.max(1, Math.ceil(m.length / 144));
++const first = (n: string): string => (String(n || "").trim().split(/\s+/)[0] || "there").slice(0, 20);
++const money = (n: unknown): number => { const v = Number(n); if (!Number.isFinite(v) || v < 0 || v > 1e9) throw new HttpsError("invalid-argument", "Invalid amount."); return Math.round(v * 100) / 100; };
++const dateStr = (v: unknown, f: string): string => { const s = String(v ?? ""); if (!DATE.test(s) || Number.isNaN(Date.parse(s))) throw new HttpsError("invalid-argument", `${f} must be YYYY-MM-DD`); return s; };
++const newCode = (): string => Array.from({ length: 7 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
++
++interface Clause { id: string; title: string; text: string; enabled: boolean; custom?: boolean }
++function cleanClauses(v: unknown): Clause[] {
++  if (!Array.isArray(v) || v.length > 60) throw new HttpsError("invalid-argument", "clauses: up to 60 items.");
++  return v.map((c: any, i) => ({ id: String(c?.id ?? `c${i}`).slice(0, 40), title: str(String(c?.title ?? ""), "clause title", 120), text: String(c?.text ?? "").slice(0, 4000), enabled: c?.enabled !== false, ...(c?.custom ? { custom: true } : {}) }));
++}
++
++type Lease = Record<string, any>;
++const col = (db: admin.firestore.Firestore, n: string) => db.collection(n);
++
++async function loadLease(db: admin.firestore.Firestore, a: Actor, id: string): Promise<{ ref: admin.firestore.DocumentReference; l: Lease }> {
++  const ref = db.doc(`${LEASES}/${str(id, "id", 60)}`); const s = await ref.get(); const l = s.data();
++  if (!s.exists || !l || l.rootId !== a.rootId) throw new HttpsError("not-found", "Lease not found.");
++  if (a.role !== "owner" && a.officeId !== l.officeId) throw forbidden();
++  return { ref, l };
++}
++const audit = (db: admin.firestore.Firestore, a: Actor, officeId: string, action: string, id: string, summary: string) =>
++  auditEntry(db, a.rootId, { actor: actorRef(a), officeId, action, entity: { kind: "lease", id } as any, summary } as any);
++const publicLease = (l: Lease) => ({ ...l, link: l.shortCode ? `${LINK_BASE}/${l.shortCode}` : null });
++
++async function staffPhones(db: admin.firestore.Firestore, l: Lease): Promise<string[]> {
++  const root = (await db.doc(`users/${l.rootId}`).get()).data() ?? {};
++  const uids = [...new Set([l.createdBy?.uid, ownerAuthUid(l.rootId, root)].filter(Boolean))] as string[];
++  const out: string[] = [];
++  for (const u of uids) { const p = await phoneOf(db, u).catch(() => ""); if (p) out.push(p); }
++  if (!out.length && root.phone) out.push(String(root.phone));
++  return [...new Set(out)];
++}
++/** Charge the account's SMS pool for the tenant message; refund when the gateway refuses. Never throws. */
++async function smsTenant(db: admin.firestore.Firestore, l: Lease, text: string): Promise<boolean> {
++  const n = smsCredits(text);
++  if (!(await reserveTokens(db, l.rootId, l.officeId, n))) return false;
++  const ok = await sendSms(l.tenantPhone, text, { product: "lease", ref: l.id });
++  if (!ok) await refundTokens(db, l.rootId, l.officeId, n);
++  return ok;
++}
++async function smsStaff(db: admin.firestore.Firestore, l: Lease, text: string): Promise<void> {
++  for (const p of await staffPhones(db, l)) await sendSms(p, text, { product: "lease", ref: l.id });
++}
++const notifyOwner = async (db: admin.firestore.Firestore, l: Lease, id: string, title: string, body: string) => {
++  const root = (await db.doc(`users/${l.rootId}`).get()).data() ?? {};
++  await notifyOnce(db, l.rootId, id, { toUid: ownerAuthUid(l.rootId, root), kind: "general", title, body, link: `/leases?lease=${l.id}`, persistent: false });
++};
++
++// ---- staff API -----------------------------------------------------------------------------------------------------------
++export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSeconds: 120, maxInstances: 10, cors: true, secrets: BUNDLE_SECRETS },
++  async (req): Promise<Record<string, unknown>> => {
++    const db = plotDb(); const a = await resolveActor(db, req.auth); requireRole(a, ...STAFF);
++    const d = (req.data ?? {}) as Record<string, any>; const op = String(d.op ?? "");
++
++    if (op === "save") {
++      const x = (d.lease ?? {}) as Record<string, any>;
++      const tid = str(String(x.tenantId ?? ""), "tenantId", 40);
++      const t = (await db.doc(`users/${a.rootId}/tenants/${tid}`).get()).data();
++      if (!t || t.deleted === true) throw new HttpsError("not-found", "Tenant not found.");
++      const officeId = String(t.officeId || HO_OFFICE_ID);
++      if (a.role !== "owner" && a.officeId !== officeId) throw forbidden();
++      const tenantPhone = normalizeKePhone(String(t.phone ?? ""));
++      if (!tenantPhone) throw new HttpsError("failed-precondition", "Tenant has no valid phone number.");
++      const startDate = dateStr(x.startDate, "startDate"), endDate = dateStr(x.endDate, "endDate");
++      if (endDate <= startDate) throw new HttpsError("invalid-argument", "End date must be after start date.");
++      const at = nowIso();
++      const body = {
++        rootId: a.rootId, officeId, tenantId: tid, propertyId: String(x.propertyId ?? t.propertyId ?? ""), unitNumber: String(x.unitNumber ?? t.unitNumber ?? "").slice(0, 40),
++        tenantName: String(t.name ?? "").slice(0, 120), tenantPhone, tenantIdNo: String(x.tenantIdNo ?? "").slice(0, 30),
++        landlordName: String(x.landlordName ?? "").slice(0, 120), landlordPhone: String(x.landlordPhone ?? "").slice(0, 20),
++        propertyName: String(x.propertyName ?? "").slice(0, 120), premises: String(x.premises ?? "").slice(0, 300),
++        startDate, endDate, rent: money(x.rent), deposit: money(x.deposit ?? 0), dueDay: Math.min(28, Math.max(1, Number(x.dueDay) || 5)), noticeDays: Math.min(180, Math.max(0, Number(x.noticeDays) || 30)),
++        clauses: cleanClauses(x.clauses), updatedAt: at,
++      };
++      let id = String(x.id ?? "");
++      if (id) {
++        const { ref, l } = await loadLease(db, a, id);
++        if (["terminated", "renewed"].includes(l.status)) throw new HttpsError("failed-precondition", `A ${l.status} lease cannot be edited.`);
++        await ref.update({ ...body, ...(l.shortCode ? { pdfStale: true } : {}) });
++      } else {
++        id = col(db, LEASES).doc().id;
++        await db.doc(`${LEASES}/${id}`).set({ id, status: "draft", createdBy: actorRef(a), createdAt: at, remindersSent: [], ...(x.renewsLeaseId ? { renewsLeaseId: String(x.renewsLeaseId) } : {}), ...body });
++      }
++      const au = audit(db, a, officeId, "lease.save", id, `Lease ${id} saved`); await db.batch().set(au.ref, au.data).commit();
++      return { id };
++    }
++
++    if (op === "issue") {
++      const { ref, l } = await loadLease(db, a, d.id);
++      if (["terminated", "renewed"].includes(l.status)) throw new HttpsError("failed-precondition", `A ${l.status} lease cannot be issued.`);
++      const b64 = String(d.pdfBase64 ?? "").replace(/^data:[^,]+,/, "");
++      if (!b64 || b64.length > 6_000_000) throw new HttpsError("invalid-argument", "PDF missing or too large.");
++      const bytes = Buffer.from(b64, "base64");
++      if (bytes.subarray(0, 4).toString() !== "%PDF") throw new HttpsError("invalid-argument", "Not a PDF.");
++      const path = `leases/${a.rootId}/${l.id}.pdf`;
++      await admin.storage().bucket().file(path).save(bytes, { contentType: "application/pdf", resumable: false });
++      let code: string = l.shortCode ?? "";
++      if (!code) for (let i = 0; i < 5 && !code; i++) {
++        const c = newCode();
++        try { await db.doc(`${LINKS}/${c}`).create({ code: c, leaseId: l.id, rootId: a.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; }
++      }
++      if (!code) throw new HttpsError("internal", "Could not allocate a link.");
++      const first_ = !l.issuedAt; const at = nowIso(); const days = daysUntil(l.endDate);
++      const status = days < 0 ? "expired" : days <= REMINDER_DAYS[0] ? "expiring" : "active";
++      await ref.update({ status, shortCode: code, pdfPath: path, pdfStale: false, issuedAt: l.issuedAt ?? at, reissuedAt: at, updatedAt: at });
++      if (l.renewsLeaseId) await db.doc(`${LEASES}/${l.renewsLeaseId}`).update({ status: "renewed", renewedBy: l.id, updatedAt: at }).catch(() => undefined);
++      const au = audit(db, a, l.officeId, "lease.issue", l.id, `Lease ${l.id} issued`); await db.batch().set(au.ref, au.data).commit();
++      const link = `${LINK_BASE}/${code}`;
++      const sms = first_
++        ? `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} is ready: ${link} . Pay rent, renew or request move-out: ${PAY_URL}`
++        : `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} was updated: ${link} . Manage it at ${PAY_URL}`;
++      const sent = await smsTenant(db, { ...l, id: l.id }, sms);
++      return { link, smsSent: sent, status };
++    }
++
++    if (op === "list") {
++      const snap = await col(db, LEASES).where("rootId", "==", a.rootId).limit(1000).get();
++      const rows = snap.docs.map((s) => s.data()).filter((l) => a.role === "owner" || l.officeId === a.officeId);
++      return { leases: rows.map(publicLease) };
++    }
++    if (op === "get") { const { l } = await loadLease(db, a, d.id); return { lease: publicLease(l) }; }
++
++    if (op === "extend") {
++      const { ref, l } = await loadLease(db, a, d.id);
++      const endDate = d.months ? addMonths(l.endDate, Math.min(60, Math.max(1, Number(d.months)))) : dateStr(d.endDate, "endDate");
++      if (endDate <= l.startDate) throw new HttpsError("invalid-argument", "Bad end date.");
++      await ref.update({ endDate, status: daysUntil(endDate) > REMINDER_DAYS[0] ? "active" : "expiring", remindersSent: [], pdfStale: true, updatedAt: nowIso() });
++      return { endDate, pdfStale: true };
++    }
++    if (op === "renew") {   // new draft for the next term; the old lease becomes 'renewed' when the new one is issued
++      const { l } = await loadLease(db, a, d.id);
++      const months = Math.min(60, Math.max(1, Number(d.months) || 12)); const startDate = addDays(l.endDate, 1);
++      const id = col(db, LEASES).doc().id, at = nowIso();
++      const { shortCode, pdfPath, issuedAt, reissuedAt, pdfStale, remindersSent, expiredNotified, renewedBy, ...keep } = l; void [shortCode, pdfPath, issuedAt, reissuedAt, pdfStale, remindersSent, expiredNotified, renewedBy];
++      await db.doc(`${LEASES}/${id}`).set({ ...keep, id, status: "draft", startDate, endDate: addDays(addMonths(startDate, months), -1), ...(d.rent != null ? { rent: money(d.rent) } : {}), renewsLeaseId: l.id, remindersSent: [], createdBy: actorRef(a), createdAt: at, updatedAt: at });
++      return { id };
++    }
++    if (op === "terminate") {
++      const { ref, l } = await loadLease(db, a, d.id); const at = nowIso();
++      await ref.update({ status: "terminated", terminatedAt: at, updatedAt: at });
++      const au = audit(db, a, l.officeId, "lease.terminate", l.id, `Lease ${l.id} terminated`); await db.batch().set(au.ref, au.data).commit();
++      return { ok: true };
++    }
++
++    if (op === "requests") {
++      const snap = await col(db, REQUESTS).where("rootId", "==", a.rootId).limit(500).get();
++      return { requests: snap.docs.map((s) => s.data()).filter((r) => a.role === "owner" || r.officeId === a.officeId).sort((x, y) => String(y.createdAt).localeCompare(String(x.createdAt))) };
++    }
++    if (op === "decide") {   // renew / extend only; move-outs are decided in the existing Move-outs screen (pmsDecideMoveOut)
++      requireRole(a, "owner", "office_admin", "manager");
++      const rRef = db.doc(`${REQUESTS}/${str(d.requestId, "requestId", 60)}`); const r = (await rRef.get()).data();
++      if (!r || r.rootId !== a.rootId) throw new HttpsError("not-found", "Request not found.");
++      if (a.role !== "owner" && a.officeId !== r.officeId) throw forbidden();
++      if (r.kind === "moveout") throw new HttpsError("failed-precondition", "Decide move-outs on the Move-outs screen.");
++      if (r.status !== "pending") throw new HttpsError("failed-precondition", "already-decided");
++      const approve = d.decision === "approved"; if (!approve && d.decision !== "rejected") throw new HttpsError("invalid-argument", "decision");
++      const { ref, l } = await loadLease(db, a, r.leaseId); const at = nowIso(); const months = Math.min(60, Math.max(1, Number(d.months ?? r.months) || 12));
++      let out: Record<string, unknown> = {};
++      if (approve && r.kind === "extend") { const endDate = addMonths(l.endDate, months); await ref.update({ endDate, status: daysUntil(endDate) > REMINDER_DAYS[0] ? "active" : "expiring", remindersSent: [], pdfStale: true, updatedAt: at }); out = { endDate, pdfStale: true }; }
++      if (approve && r.kind === "renew") { const startDate = addDays(l.endDate, 1); const id = col(db, LEASES).doc().id;
++        const { shortCode, pdfPath, issuedAt, reissuedAt, pdfStale, remindersSent, expiredNotified, renewedBy, ...keep } = l; void [shortCode, pdfPath, issuedAt, reissuedAt, pdfStale, remindersSent, expiredNotified, renewedBy];
++        await db.doc(`${LEASES}/${id}`).set({ ...keep, id, status: "draft", startDate, endDate: addDays(addMonths(startDate, months), -1), renewsLeaseId: l.id, remindersSent: [], createdBy: actorRef(a), createdAt: at, updatedAt: at }); out = { newLeaseId: id }; }
++      await rRef.update({ status: approve ? "approved" : "rejected", decidedBy: actorRef(a), decidedAt: at, months });
++      await smsTenant(db, l, approve
++        ? `Hi ${first(l.tenantName)}, your lease ${r.kind} request for ${l.unitNumber} was approved. A new agreement will be sent to you. ${PAY_URL}`
++        : `Hi ${first(l.tenantName)}, your lease ${r.kind} request for ${l.unitNumber} was not approved. Please contact your landlord/agent. ${PAY_URL}`);
++      return { ok: true, ...out };
++    }
++    throw new HttpsError("invalid-argument", "Unknown op.");
++  });
++
++// ---- tenant API ----------------------------------------------------------------------------------------------------------
++export const payLease = onCall({ region: REGION, memory: "256MiB", timeoutSeconds: 60, maxInstances: 10, cors: true, secrets: BUNDLE_SECRETS },
++  async (req): Promise<Record<string, unknown>> => {
++    if (!req.auth) throw new HttpsError("unauthenticated", "Sign in required.");
++    const tok = req.auth.token as { phone_number?: unknown; otp_phone?: unknown };
++    const phone = normalizeKePhone(String(tok.otp_phone || tok.phone_number || ""));
++    if (!phone) throw new HttpsError("permission-denied", "Verified phone required.");
++    const db = plotDb(); const d = (req.data ?? {}) as Record<string, any>; const op = String(d.op ?? "");
++    const mine = async () => (await col(db, LEASES).where("tenantPhone", "==", phone).limit(50).get()).docs.map((s) => s.data()).filter((l) => l.shortCode && ["active", "expiring", "expired"].includes(l.status));
++
++    if (op === "mine") {
++      const leases = await mine();
++      const reqs = (await col(db, REQUESTS).where("tenantPhone", "==", phone).limit(50).get()).docs.map((s) => s.data());
++      return { leases: leases.map((l) => ({ id: l.id, unitNumber: l.unitNumber, propertyName: l.propertyName, startDate: l.startDate, endDate: l.endDate, rent: l.rent, status: l.status, daysLeft: daysUntil(l.endDate), link: `${LINK_BASE}/${l.shortCode}` })),
++        requests: reqs.map((r) => ({ id: r.id, leaseId: r.leaseId, kind: r.kind, status: r.status, months: r.months ?? null, moveOutDate: r.moveOutDate ?? null, createdAt: r.createdAt })) };
++    }
++    if (op === "request") {
++      const kind = String(d.kind); if (!["renew", "extend", "moveout"].includes(kind)) throw new HttpsError("invalid-argument", "kind");
++      const l = (await mine()).find((x) => x.id === d.leaseId); if (!l) throw new HttpsError("not-found", "Lease not found.");
++      if (l.status === "expired" && kind !== "renew") throw new HttpsError("failed-precondition", "This lease has expired; ask to renew.");
++      const open = await col(db, REQUESTS).where("leaseId", "==", l.id).where("status", "==", "pending").limit(5).get();
++      if (open.docs.some((s) => s.data().kind === kind)) throw new HttpsError("already-exists", "You already have this request pending.");
++      const at = nowIso(); const id = col(db, REQUESTS).doc().id; const note = String(d.note ?? "").slice(0, 300);
++      const months = kind === "moveout" ? undefined : Math.min(24, Math.max(1, Number(d.months) || 12));
++      const rec: Record<string, any> = { id, rootId: l.rootId, officeId: l.officeId, leaseId: l.id, tenantId: l.tenantId, tenantName: l.tenantName, tenantPhone: phone, unitNumber: l.unitNumber, kind, status: "pending", note, createdAt: at, ...(months ? { months } : {}) };
++      if (kind === "moveout") {   // reuse the existing Move-outs screen: same document shape pmsDecideMoveOut already decides
++        const moveOutDate = dateStr(d.moveOutDate, "moveOutDate"); if (moveOutDate < todayNairobi()) throw new HttpsError("invalid-argument", "Move-out date is in the past.");
++        const mid = db.collection(`users/${l.rootId}/moveOutRequests`).doc().id;
++        await db.doc(`users/${l.rootId}/moveOutRequests/${mid}`).set({ id: mid, tenantId: Number(l.tenantId) || l.tenantId, propertyId: Number(l.propertyId) || l.propertyId, officeId: l.officeId, requestedBy: { uid: `tenant:${phone}`, role: "agent", officeId: l.officeId }, requestedAt: at, moveOutDate, reason: note || "Requested by tenant in PAY", status: "pending", source: "tenant", leaseId: l.id, tenantPhone: phone });
++        rec.moveOutRequestId = mid; rec.moveOutDate = moveOutDate;
++      }
++      await db.doc(`${REQUESTS}/${id}`).set(rec);
++      const what = kind === "moveout" ? `move-out on ${rec.moveOutDate}` : `${kind} (${months} mo)`;
++      await notifyOwner(db, l, `leasereq:${id}`, "Lease request", `${l.tenantName} (${l.unitNumber}) requested ${what}.`);
++      await smsStaff(db, l, `Lease request: ${l.tenantName}, ${l.unitNumber} wants to ${what}. Open PMS to decide.`);
++      await smsTenant(db, l, `Hi ${first(l.tenantName)}, your ${kind === "moveout" ? "move-out" : kind} request for ${l.unitNumber} was sent. We will SMS you once it is decided.`);
++      return { id };
++    }
++    throw new HttpsError("invalid-argument", "Unknown op.");
++  });
++
++// ---- public PDF link: https://pay.samuhia.co.ke/l/<code> -------------------------------------------------------------------
++export const leaseLink = onRequest({ region: "us-central1", memory: "256MiB", maxInstances: 10, timeoutSeconds: 60 }, async (req, res) => {
++  const m = /^\/(?:l\/)?([a-z0-9]{5,12})\/?$/.exec(req.path || ""); if (!m) { res.status(404).send("Not found"); return; }
++  const db = plotDb(); const ref = db.doc(`${LINKS}/${m[1]}`); const s = (await ref.get()).data();
++  if (!s) { res.status(404).send("Link not found"); return; }
++  const file = admin.storage().bucket().file(String(s.path));
++  if (!(await file.exists())[0]) { res.status(404).send("Document not available"); return; }
++  ref.update({ clicks: admin.firestore.FieldValue.increment(1) }).catch(() => undefined);
++  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="lease-${m[1]}.pdf"`, "Cache-Control": "private, max-age=300" });
++  file.createReadStream().on("error", () => { if (!res.headersSent) res.status(500).end(); }).pipe(res);
++});
++
++// ---- daily job -----------------------------------------------------------------------------------------------------------
++export async function runLeaseReminders(db: admin.firestore.Firestore, nowMs = Date.now(), deadlineMs = Infinity): Promise<{ checked: number; reminded: number; expired: number }> {
++  const today = todayNairobi(nowMs); let checked = 0, reminded = 0, expired = 0; let last: admin.firestore.QueryDocumentSnapshot | undefined;
++  for (;;) {
++    let q = col(db, LEASES).where("status", "in", ["active", "expiring"]).orderBy(admin.firestore.FieldPath.documentId()).limit(300);
++    if (last) q = q.startAfter(last);
++    const snap = await q.get(); if (snap.empty) break; last = snap.docs[snap.docs.length - 1];
++    for (const s of snap.docs) {
++      if (Date.now() > deadlineMs) return { checked, reminded, expired };
++      const l = s.data(); checked++;
++      try {
++        const days = daysUntil(l.endDate, today);
++        if (days < 0) {
++          await s.ref.update({ status: "expired", expiredNotified: true, updatedAt: nowIso() }); expired++;
++          if (!l.expiredNotified) {
++            await smsTenant(db, l, `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} ended on ${l.endDate}. To renew, open ${PAY_URL}`);
++            await smsStaff(db, l, `Lease expired: ${l.tenantName}, ${l.unitNumber} (ended ${l.endDate}). Renew or terminate in PMS > Leases.`);
++            await notifyOwner(db, l, `leaseexp:${l.id}`, "Lease expired", `${l.tenantName} (${l.unitNumber}) lease ended ${l.endDate}.`);
++          }
++          continue;
++        }
++        const { send, sentAll } = dueReminder(days, Array.isArray(l.remindersSent) ? l.remindersSent : []);
++        if (send == null) continue;
++        await s.ref.update({ status: "expiring", remindersSent: sentAll, updatedAt: nowIso() });   // marked first: a retry never double-sends
++        await smsTenant(db, l, `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} ends on ${l.endDate} (${days} days). Renew or extend: ${PAY_URL}`);
++        await smsStaff(db, l, `Lease ending in ${days} days: ${l.tenantName}, ${l.unitNumber} (${l.endDate}). Renew in PMS > Leases.`);
++        await notifyOwner(db, l, `leaserem:${l.id}:${send}`, `Lease ends in ${days} days`, `${l.tenantName} (${l.unitNumber}) lease ends ${l.endDate}.`);
++        reminded++;
++      } catch (e) { console.error("lease reminder", s.id, (e as Error).message); }
++    }
++  }
++  return { checked, reminded, expired };
++}
++export const jobLeaseReminders = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 540, memory: "512MiB", secrets: BUNDLE_SECRETS },
++  async () => { console.log("jobLeaseReminders", await runLeaseReminders(plotDb(), Date.now(), Date.now() + 480_000)); });
+diff --git a/functions/src/pmsMultiUser/moveOut.ts b/functions/src/pmsMultiUser/moveOut.ts
+index 42be8d5..8c4f8b4 100644
+--- a/functions/src/pmsMultiUser/moveOut.ts
++++ b/functions/src/pmsMultiUser/moveOut.ts
+@@ -5,10 +5,11 @@ import { HttpsError, onCall } from "firebase-functions/v2/https";
+ import { REGION, plotDb } from "../mychama/config";
+ import { auditEntry } from "./audit";
+ import { actorRef, canDecideMoveOut, forbidden, resolveActor } from "./authz";
+-import { notificationSet, nowIso } from "./notify";
++import { BUNDLE_SECRETS } from "../secretsBundle";
++import { notificationSet, nowIso, refundTokens, reserveTokens, sendSms } from "./notify";
+ import type { MoveOutRequest } from "./types";
+ 
+-export const pmsDecideMoveOut = onCall({ region: REGION, memory: "256MiB", timeoutSeconds: 60, maxInstances: 10, cors: true },
++export const pmsDecideMoveOut = onCall({ region: REGION, memory: "256MiB", timeoutSeconds: 60, maxInstances: 10, cors: true, secrets: BUNDLE_SECRETS },
+   async (req): Promise<{ ok: true }> => {
+     const db = plotDb();
+     const a = await resolveActor(db, req.auth);
+@@ -34,5 +35,20 @@ export const pmsDecideMoveOut = onCall({ region: REGION, memory: "256MiB", timeo
+         t.set(n.ref, n.data);
+       }
+     });
++    // Tenant-originated request (from PAY): close the lease on confirm and tell the tenant either way. Never fails the decision.
++    try {
++      const r = (await rRef.get()).data() as (MoveOutRequest & { source?: string; leaseId?: string; tenantPhone?: string }) | undefined;
++      if (r?.source === "tenant" && r.leaseId && r.tenantPhone) {
++        const lRef = db.doc(`pmsLeases/${r.leaseId}`); const l = (await lRef.get()).data();
++        if (l && l.rootId === a.rootId) {
++          if (decision === "confirmed") await lRef.update({ status: "terminated", terminatedAt: nowIso(), updatedAt: nowIso() });
++          const rq = await db.collection("pmsLeaseRequests").where("leaseId", "==", r.leaseId).where("moveOutRequestId", "==", r.id).limit(1).get();
++          if (!rq.empty) await rq.docs[0].ref.update({ status: decision === "confirmed" ? "approved" : "rejected", decidedBy: actorRef(a), decidedAt: nowIso() });
++          const msg = decision === "confirmed" ? `Hi, your move-out for ${l.unitNumber} on ${r.moveOutDate} is confirmed. Please settle any balance at pay.samuhia.co.ke` : `Hi, your move-out request for ${l.unitNumber} was not approved. Please contact your landlord/agent.`;
++          const n = Math.max(1, Math.ceil(msg.length / 144));
++          if (await reserveTokens(db, a.rootId, r.officeId, n)) { if (!(await sendSms(r.tenantPhone, msg, { product: "lease", ref: r.leaseId }))) await refundTokens(db, a.rootId, r.officeId, n); }
++        }
++      }
++    } catch (e) { console.error("moveOut lease follow-up", (e as Error).message); }
+     return { ok: true };
+   });
+diff --git a/functions/src/scheduler/registry.ts b/functions/src/scheduler/registry.ts
+index 73062dd..972fe10 100644
+--- a/functions/src/scheduler/registry.ts
++++ b/functions/src/scheduler/registry.ts
+@@ -75,6 +75,8 @@ export const JOBS: JobDef[] = [
+     what: "daily 05:30: post salary expense rows on each member's pay day (idempotent per member and month)" },
+   { id: "jobPmsRollup", owner: "PAY", at: cron("30 2 * * *"), timeoutSeconds: 540,
+     what: "nightly 02:30 (or runNow): per-office and per-agent rollups for this and last month" },
++  { id: "jobLeaseReminders", owner: "PAY", at: cron("0 8 * * *"), catchUpMinutes: 720, timeoutSeconds: 540,
++    what: "daily 08:00: expire ended leases; SMS tenant + agent/landlord at 60/30/7 days (idempotent per threshold)" },
+   { id: "jobPmsStaleInvites", owner: "PAY", at: cron("0 7 * * 1"), catchUpMinutes: 720, timeoutSeconds: 300,
+     what: "Monday 07:00: flag invites never activated after 14 days" },
+ 
+diff --git a/src/LeaseCard.tsx b/src/LeaseCard.tsx
+new file mode 100644
+index 0000000..ded18e9
+--- /dev/null
++++ b/src/LeaseCard.tsx
+@@ -0,0 +1,74 @@
++// LeaseCard.tsx - tenant's lease(s): download the agreement, request renew / extend / move-out. Decisions happen in PMS.
++import React, { useCallback, useEffect, useState } from 'react';
++import { httpsCallable } from 'firebase/functions';
++import { FileText, Loader2 } from 'lucide-react';
++import { functions } from './Firebase';
++
++interface L { id: string; unitNumber: string; propertyName: string; startDate: string; endDate: string; rent: number; status: string; daysLeft: number; link: string }
++interface R { id: string; leaseId: string; kind: string; status: string; months: number | null; moveOutDate: string | null }
++type Kind = 'renew' | 'extend' | 'moveout';
++const call = httpsCallable(functions, 'payLease');
++const label: Record<string, string> = { active: 'Active', expiring: 'Ending soon', expired: 'Expired' };
++const tone: Record<string, string> = { active: 'bg-green-100 text-green-800', expiring: 'bg-amber-100 text-amber-800', expired: 'bg-red-100 text-red-800' };
++
++const LeaseCard: React.FC = () => {
++  const [leases, setLeases] = useState<L[]>([]); const [reqs, setReqs] = useState<R[]>([]);
++  const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false);
++  const [form, setForm] = useState<{ leaseId: string; kind: Kind } | null>(null);
++  const [months, setMonths] = useState(12); const [moveOut, setMoveOut] = useState(''); const [note, setNote] = useState('');
++  const [msg, setMsg] = useState('');
++
++  const load = useCallback(async () => {
++    try { const r: any = (await call({ op: 'mine' })).data; setLeases(r.leases || []); setReqs(r.requests || []); } catch { /* no lease yet */ } finally { setLoading(false); }
++  }, []);
++  useEffect(() => { void load(); }, [load]);
++
++  const submit = async () => {
++    if (!form) return; setBusy(true); setMsg('');
++    try {
++      await call({ op: 'request', leaseId: form.leaseId, kind: form.kind, months, moveOutDate: moveOut, note });
++      setForm(null); setNote(''); setMsg('Request sent. We will SMS you when it is decided.'); await load();
++    } catch (e: any) { setMsg(e?.message || 'Could not send the request.'); } finally { setBusy(false); }
++  };
++
++  if (loading) return null;
++  if (!leases.length) return null;
++  return (
++    <div className="bg-white rounded-lg shadow p-4 mb-6">
++      <h2 className="text-lg font-semibold text-gray-900 mb-3 flex items-center gap-2"><FileText className="w-5 h-5" /> My lease</h2>
++      {leases.map((l) => {
++        const pending = reqs.filter((r) => r.leaseId === l.id && r.status === 'pending');
++        return (
++          <div key={l.id} className="border rounded-lg p-3 mb-3">
++            <div className="flex items-center justify-between flex-wrap gap-2">
++              <div><p className="font-semibold">{l.propertyName} - {l.unitNumber}</p>
++                <p className="text-sm text-gray-600">{l.startDate} to {l.endDate} - KES {Number(l.rent).toLocaleString()}/month</p></div>
++              <span className={`text-xs px-2 py-1 rounded-full ${tone[l.status] || ''}`}>{label[l.status] || l.status}{l.status !== 'expired' && l.daysLeft <= 60 ? ` (${l.daysLeft}d)` : ''}</span>
++            </div>
++            <div className="flex flex-wrap gap-2 mt-3">
++              <a href={l.link} target="_blank" rel="noreferrer" className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white">Download PDF</a>
++              {(['renew', 'extend', 'moveout'] as Kind[]).filter((k) => !(l.status === 'expired' && k !== 'renew') && !pending.some((p) => p.kind === k)).map((k) => (
++                <button key={k} onClick={() => { setForm({ leaseId: l.id, kind: k }); setMsg(''); }} className="px-3 py-1.5 text-sm rounded border">{k === 'moveout' ? 'Request move-out' : k === 'renew' ? 'Renew' : 'Extend'}</button>
++              ))}
++            </div>
++            {pending.map((p) => <p key={p.id} className="text-sm text-amber-700 mt-2">Pending: {p.kind === 'moveout' ? `move-out on ${p.moveOutDate}` : `${p.kind} (${p.months} mo)`} - awaiting your landlord/agent</p>)}
++            {form?.leaseId === l.id && (
++              <div className="mt-3 p-3 bg-gray-50 rounded space-y-2">
++                {form.kind === 'moveout'
++                  ? <label className="block text-sm">Move-out date<input type="date" value={moveOut} min={new Date().toISOString().slice(0, 10)} onChange={(e) => setMoveOut(e.target.value)} className="block mt-1 border rounded px-2 py-1" /></label>
++                  : <label className="block text-sm">For how many months<select value={months} onChange={(e) => setMonths(Number(e.target.value))} className="block mt-1 border rounded px-2 py-1">{[3, 6, 12, 24].map((m) => <option key={m} value={m}>{m}</option>)}</select></label>}
++                <input value={note} maxLength={300} onChange={(e) => setNote(e.target.value)} placeholder="Note (optional)" className="w-full border rounded px-2 py-1 text-sm" />
++                <div className="flex gap-2">
++                  <button disabled={busy || (form.kind === 'moveout' && !moveOut)} onClick={submit} className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white disabled:opacity-50">{busy ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Send request'}</button>
++                  <button onClick={() => setForm(null)} className="px-3 py-1.5 text-sm rounded border">Cancel</button>
++                </div>
++              </div>
++            )}
++          </div>
++        );
++      })}
++      {msg && <p className="text-sm text-gray-700">{msg}</p>}
++    </div>
++  );
++};
++export default LeaseCard;
+diff --git a/src/TenantView.tsx b/src/TenantView.tsx
+index 39cef36..15e416a 100644
+--- a/src/TenantView.tsx
++++ b/src/TenantView.tsx
+@@ -23,6 +23,7 @@ async function loadAllPayments(invoices: Invoice[], idNumber: string | number, a
+ import PaymentModal from './PaymentModal';
+ import BrandLogo from './theme/BrandLogo';
+ import ChamaSection from './mychama/ChamaSection';
++import LeaseCard from './LeaseCard';
+ import LipaMosMos from './LipaMosMos';
+ import { splitInvoiceOutstanding } from './mychama/calc';
+ import CreditReportPanel from './CreditReport';
+@@ -239,6 +240,7 @@ const TenantView: React.FC = () => {
+         </div>
+ 
+         {/* MyChama (chama obligations next to rent; rent figures are passed in, never queried) */}
++        <LeaseCard />
+         <ChamaSection
+           role="tenant"
+           rentDue={splitInvoiceOutstanding(invoices).rentDue}

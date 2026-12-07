@@ -55,7 +55,7 @@ EXCLUDE_DEFAULT=""
 REQUIRED_UNTRACKED=()
 # ===== end CONFIG ===========================================================================================
 
-BATCH_SIZE="${BATCH_SIZE:-4}"
+BATCH_SIZE="${BATCH_SIZE:-5}"
 RETRIES="${RETRIES:-3}"
 PAUSE="${PAUSE:-30}"
 RETRY_PAUSE="${RETRY_PAUSE:-60}"

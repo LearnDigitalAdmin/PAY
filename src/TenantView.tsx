@@ -23,6 +23,7 @@ async function loadAllPayments(invoices: Invoice[], idNumber: string | number, a
 import PaymentModal from './PaymentModal';
 import BrandLogo from './theme/BrandLogo';
 import ChamaSection from './mychama/ChamaSection';
+import LeaseCard from './LeaseCard';
 import LipaMosMos from './LipaMosMos';
 import { splitInvoiceOutstanding } from './mychama/calc';
 import CreditReportPanel from './CreditReport';
@@ -239,6 +240,7 @@ const TenantView: React.FC = () => {
         </div>
 
         {/* MyChama (chama obligations next to rent; rent figures are passed in, never queried) */}
+        <LeaseCard />
         <ChamaSection
           role="tenant"
           rentDue={splitInvoiceOutstanding(invoices).rentDue}
