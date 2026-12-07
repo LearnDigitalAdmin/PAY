@@ -1,5 +1,5 @@
 // CreditReport.tsx - the tenant's own credit report. Works for every tenant, whatever plan their landlord is on.
-//   1. confirm the ID  2. a one-time code goes to the phone the landlord holds for that ID  3. pay KES 200 by M-Pesa  4. signed report with QR.
+//   1. confirm the ID  2. a one-time code goes to the phone the landlord holds for that ID  3. (free)  4. signed report with QR.
 // The server decides the price and whether the record is healthy enough; this component only shows what it is told.
 import React, { useEffect, useRef, useState } from 'react';
 import { httpsCallable } from 'firebase/functions';
@@ -44,7 +44,7 @@ const CreditReportPanel: React.FC<{ idNumber: string }> = ({ idNumber }) => {
 
   const run = async (f: () => Promise<void>) => { setBusy(true); setErr(null); try { await f(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
   const begin = () => run(async () => { const o = await call<Order>('creditTenantStart', { idNumber }); sessionStorage.setItem(STORE, o.orderId); setOrder(o); });
-  const verify = () => run(async () => setOrder(await call<Order>('creditTenantVerify', { orderId: order!.orderId, code })));
+  const verify = () => run(async () => { started.current = Date.now(); setOrder(await call<Order>('creditTenantVerify', { orderId: order!.orderId, code })); });
   const resend = () => run(async () => { await call('creditTenantResendOtp', { orderId: order!.orderId }); });
   const pay = () => run(async () => { started.current = Date.now(); setOrder(await call<Order>('creditTenantPay', { orderId: order!.orderId, phone })); });
 
@@ -52,7 +52,7 @@ const CreditReportPanel: React.FC<{ idNumber: string }> = ({ idNumber }) => {
   return (
     <div className="bg-white rounded-xl shadow-md p-6 mb-8">
       <div className="flex items-center mb-1"><Award className="w-6 h-6 mr-2 text-blue-600" /><h2 className="text-lg font-bold text-gray-900">My rent credit report</h2></div>
-      <p className="text-sm text-gray-600 mb-4">A signed report of how you pay rent (early, on time, late, part-paid) that you can show a lender or a new landlord. It costs KES 200 and is checked with a code sent to the phone your landlord has for you.</p>
+      <p className="text-sm text-gray-600 mb-4">A signed report of how you pay rent (early, on time, late, part-paid) that you can show a lender or a new landlord. It is free and is checked with a code sent to the phone your landlord has for you.</p>
       {err && <div role="alert" className="flex items-start gap-2 rounded-lg bg-red-50 p-3 text-sm text-red-700 mb-3"><AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />{err}</div>}
 
       {!order && <button onClick={() => void begin()} disabled={busy || !idNumber} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{busy && <Loader2 className="w-4 h-4 animate-spin" />} Get my credit report</button>}

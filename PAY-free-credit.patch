@@ -1,0 +1,86 @@
+diff --git a/functions/src/credit/api.ts b/functions/src/credit/api.ts
+index 031e186..f08d9dc 100644
+--- a/functions/src/credit/api.ts
++++ b/functions/src/credit/api.ts
+@@ -25,7 +25,7 @@ export const creditStatus = onCall(LIGHT, (r: Req) => guard(() => svc.csStatus(s
+ export const creditList = onCall(LIGHT, (r: Req) => guard(() => svc.csList(svc.defaultDeps(), r.auth)));
+ 
+ // the tenant's own report (public line: no sign-in required)
+-export const creditTenantStart = onCall(LIGHT, (r: Req) => guard(() => svc.ctStart(svc.defaultDeps(), r.auth?.uid ? `uid:${r.auth.uid}` : ipOf(r), r.data ?? {}, r.auth?.uid ? SIGNED_IN_STARTS_PER_HOUR : undefined)));
++export const creditTenantStart = onCall(LIGHT, (r: Req) => guard(() => svc.ctStart(svc.defaultDeps(), r.auth?.uid ? `uid:${r.auth.uid}` : ipOf(r), r.data ?? {}, r.auth?.uid ? SIGNED_IN_STARTS_PER_HOUR : undefined, true)));
+ export const creditTenantResendOtp = onCall(LIGHT, (r: Req) => guard(() => svc.ctResendOtp(svc.defaultDeps(), r.data ?? {})));
+ export const creditTenantVerify = onCall(LIGHT, (r: Req) => guard(() => svc.ctVerifyOtp(svc.defaultDeps(), r.data ?? {})));
+ export const creditTenantPay = onCall(LIGHT, (r: Req) => guard(() => svc.ctPay(svc.defaultDeps(), r.data ?? {})));
+@@ -44,7 +44,7 @@ export const creditPublic = onRequest({ ...LIGHT, invoker: "public" }, async (re
+   const chanPhone = trusted && typeof b.channelPhone === "string" ? b.channelPhone.replace(/[^\d+]/g, "").slice(0, 16) : "";
+   const ip = chanPhone ? `chan:${chanPhone}` : (typeof req.headers["x-forwarded-for"] === "string" ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : "") || req.ip;
+   try {
+-    const out = b.action === "start" ? await svc.ctStart(d, ip, b)
++    const out = b.action === "start" ? await svc.ctStart(d, ip, b, undefined, trusted)
+       : b.action === "resend" ? await svc.ctResendOtp(d, b)
+       : b.action === "verify" ? await svc.ctVerifyOtp(d, b)
+       : b.action === "pay" ? await svc.ctPay(d, b)
+diff --git a/functions/src/credit/service.ts b/functions/src/credit/service.ts
+index c2c0a40..bffe6c4 100644
+--- a/functions/src/credit/service.ts
++++ b/functions/src/credit/service.ts
+@@ -246,7 +246,8 @@ const ipOf = (ip: string | undefined) => sha(`ip:${ip || "unknown"}`);
+ const otpText = (code: string) => `Samuhia: your verification code is ${code}. Use it to get your rent credit report. Valid for 5 minutes. Do not share it.`;
+ 
+ /** `who` is the signed-in account ("uid:...") when there is one, otherwise the caller's IP; a signed-in caller gets `perHour` instead of the anonymous limit. */
+-export async function ctStart(d: Deps, who: string | undefined, data: { idNumber?: unknown }, perHour: number = PUBLIC_STARTS_PER_HOUR_PER_IP) {
++/** `free`: PAY app and the trusted WhatsApp channel get the tenant report at no charge. Desk and other anonymous callers still pay PRICE_TENANT_REPORT_KES. */
++export async function ctStart(d: Deps, who: string | undefined, data: { idNumber?: unknown }, perHour: number = PUBLIC_STARTS_PER_HOUR_PER_IP, free = false) {
+   const now = d.now();
+   await hit(d.db, `tstart:${ipOf(who)}`, perHour, 3_600_000, now, "requests from this device or account");
+   const { s, p } = await profileFor(d, data.idNumber);
+@@ -255,7 +256,7 @@ export async function ctStart(d: Deps, who: string | undefined, data: { idNumber
+   const h = await liveHealth(d.db, p, now);
+   if (h.score < MIN_HEALTH_TENANT) throw new HttpsError("failed-precondition", `Your record is not yet strong enough for a credit report (data health ${h.score}/100, needs ${MIN_HEALTH_TENANT}). It improves with recent rent payments and a longer history.`, { health: h.score, min: MIN_HEALTH_TENANT });
+   if (!p.contact?.phone) throw new HttpsError("failed-precondition", "There is no mobile number on file for this ID. Ask your landlord to add your phone number in Plot Yangu.");
+-  const o: Order = { orderId: rid(), kind: "tenant", state: "otp_sent", subjectKey: s.key, idLast: s.id.slice(-3), priceKes: PRICE_TENANT_REPORT_KES, createdAt: now, expiresAt: now + ORDER_TTL_MS, phoneKey: p.contact.phoneKey, phoneMasked: maskPhone(p.contact.phone), ttlAt: new Date(now + UNPAID_ORDER_TTL_MS) };
++  const o: Order = { orderId: rid(), kind: "tenant", state: "otp_sent", subjectKey: s.key, idLast: s.id.slice(-3), priceKes: free ? 0 : PRICE_TENANT_REPORT_KES, createdAt: now, expiresAt: now + ORDER_TTL_MS, phoneKey: p.contact.phoneKey, phoneMasked: maskPhone(p.contact.phone), ttlAt: new Date(now + UNPAID_ORDER_TTL_MS) };
+   await save(d, o);
+   try { const r = await sendOtp(d.db, { actorKey: o.orderId, scope: "credit", ownerPhone: p.contact.phone, phoneKey: p.contact.phoneKey, text: otpText }, d.otp); return { ...(await view(o)), ...r, health: h.score }; }
+   catch (e) { await ordersCol(d.db).doc(o.orderId).delete().catch(() => undefined); throw toHttpsError(e); }
+@@ -276,6 +277,11 @@ export async function ctVerifyOtp(d: Deps, data: { orderId?: unknown; code?: unk
+     const recent = (await ordersCol(d.db).where("subjectKey", "==", o.subjectKey).limit(30).get()).docs.map((x) => x.data() as Order)
+       .filter((x) => x.kind === "tenant" && x.state === "ready" && x.orderId !== o.orderId && d.now() - (x.createdAt ?? 0) < TENANT_REUSE_MS).sort((x, y) => y.createdAt - x.createdAt)[0];
+     if (recent) { const reused: Order = { ...o, state: "ready", reportCode: recent.reportCode, pdfPath: recent.pdfPath, summary: recent.summary, detail: recent.detail, priceKes: 0 }; await save(d, reused); return view(reused, "You already have today's report."); }
++    if (!(o.priceKes > 0)) {   // free channel (PAY app, WhatsApp): no payment step. "paid" is what makes the generator pick the order up.
++      const { ttlAt: _ttl, ...rest } = o;
++      const freeOrder: Order = { ...rest, state: "paid", paidAt: d.now(), paidReference: "FREE", error: null }; await save(d, freeOrder);
++      return view(freeOrder, "Verified. Your report is being prepared.");
++    }
+     const next: Order = { ...o, state: "payment_required" }; await save(d, next);
+     return view(next, `Verified. The report costs KES ${o.priceKes}.`);
+   }
+diff --git a/src/CreditReport.tsx b/src/CreditReport.tsx
+index 0c39a82..9df9574 100644
+--- a/src/CreditReport.tsx
++++ b/src/CreditReport.tsx
+@@ -1,5 +1,5 @@
+ // CreditReport.tsx - the tenant's own credit report. Works for every tenant, whatever plan their landlord is on.
+-//   1. confirm the ID  2. a one-time code goes to the phone the landlord holds for that ID  3. pay KES 200 by M-Pesa  4. signed report with QR.
++//   1. confirm the ID  2. a one-time code goes to the phone the landlord holds for that ID  3. (free)  4. signed report with QR.
+ // The server decides the price and whether the record is healthy enough; this component only shows what it is told.
+ import React, { useEffect, useRef, useState } from 'react';
+ import { httpsCallable } from 'firebase/functions';
+@@ -44,7 +44,7 @@ const CreditReportPanel: React.FC<{ idNumber: string }> = ({ idNumber }) => {
+ 
+   const run = async (f: () => Promise<void>) => { setBusy(true); setErr(null); try { await f(); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
+   const begin = () => run(async () => { const o = await call<Order>('creditTenantStart', { idNumber }); sessionStorage.setItem(STORE, o.orderId); setOrder(o); });
+-  const verify = () => run(async () => setOrder(await call<Order>('creditTenantVerify', { orderId: order!.orderId, code })));
++  const verify = () => run(async () => { started.current = Date.now(); setOrder(await call<Order>('creditTenantVerify', { orderId: order!.orderId, code })); });
+   const resend = () => run(async () => { await call('creditTenantResendOtp', { orderId: order!.orderId }); });
+   const pay = () => run(async () => { started.current = Date.now(); setOrder(await call<Order>('creditTenantPay', { orderId: order!.orderId, phone })); });
+ 
+@@ -52,7 +52,7 @@ const CreditReportPanel: React.FC<{ idNumber: string }> = ({ idNumber }) => {
+   return (
+     <div className="bg-white rounded-xl shadow-md p-6 mb-8">
+       <div className="flex items-center mb-1"><Award className="w-6 h-6 mr-2 text-blue-600" /><h2 className="text-lg font-bold text-gray-900">My rent credit report</h2></div>
+-      <p className="text-sm text-gray-600 mb-4">A signed report of how you pay rent (early, on time, late, part-paid) that you can show a lender or a new landlord. It costs KES 200 and is checked with a code sent to the phone your landlord has for you.</p>
++      <p className="text-sm text-gray-600 mb-4">A signed report of how you pay rent (early, on time, late, part-paid) that you can show a lender or a new landlord. It is free and is checked with a code sent to the phone your landlord has for you.</p>
+       {err && <div role="alert" className="flex items-start gap-2 rounded-lg bg-red-50 p-3 text-sm text-red-700 mb-3"><AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />{err}</div>}
+ 
+       {!order && <button onClick={() => void begin()} disabled={busy || !idNumber} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{busy && <Loader2 className="w-4 h-4 animate-spin" />} Get my credit report</button>}

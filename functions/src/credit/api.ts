@@ -25,7 +25,7 @@ export const creditStatus = onCall(LIGHT, (r: Req) => guard(() => svc.csStatus(s
 export const creditList = onCall(LIGHT, (r: Req) => guard(() => svc.csList(svc.defaultDeps(), r.auth)));
 
 // the tenant's own report (public line: no sign-in required)
-export const creditTenantStart = onCall(LIGHT, (r: Req) => guard(() => svc.ctStart(svc.defaultDeps(), r.auth?.uid ? `uid:${r.auth.uid}` : ipOf(r), r.data ?? {}, r.auth?.uid ? SIGNED_IN_STARTS_PER_HOUR : undefined)));
+export const creditTenantStart = onCall(LIGHT, (r: Req) => guard(() => svc.ctStart(svc.defaultDeps(), r.auth?.uid ? `uid:${r.auth.uid}` : ipOf(r), r.data ?? {}, r.auth?.uid ? SIGNED_IN_STARTS_PER_HOUR : undefined, true)));
 export const creditTenantResendOtp = onCall(LIGHT, (r: Req) => guard(() => svc.ctResendOtp(svc.defaultDeps(), r.data ?? {})));
 export const creditTenantVerify = onCall(LIGHT, (r: Req) => guard(() => svc.ctVerifyOtp(svc.defaultDeps(), r.data ?? {})));
 export const creditTenantPay = onCall(LIGHT, (r: Req) => guard(() => svc.ctPay(svc.defaultDeps(), r.data ?? {})));
@@ -44,7 +44,7 @@ export const creditPublic = onRequest({ ...LIGHT, invoker: "public" }, async (re
   const chanPhone = trusted && typeof b.channelPhone === "string" ? b.channelPhone.replace(/[^\d+]/g, "").slice(0, 16) : "";
   const ip = chanPhone ? `chan:${chanPhone}` : (typeof req.headers["x-forwarded-for"] === "string" ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : "") || req.ip;
   try {
-    const out = b.action === "start" ? await svc.ctStart(d, ip, b)
+    const out = b.action === "start" ? await svc.ctStart(d, ip, b, undefined, trusted)
       : b.action === "resend" ? await svc.ctResendOtp(d, b)
       : b.action === "verify" ? await svc.ctVerifyOtp(d, b)
       : b.action === "pay" ? await svc.ctPay(d, b)

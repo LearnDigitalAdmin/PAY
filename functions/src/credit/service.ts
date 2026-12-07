@@ -246,7 +246,8 @@ const ipOf = (ip: string | undefined) => sha(`ip:${ip || "unknown"}`);
 const otpText = (code: string) => `Samuhia: your verification code is ${code}. Use it to get your rent credit report. Valid for 5 minutes. Do not share it.`;
 
 /** `who` is the signed-in account ("uid:...") when there is one, otherwise the caller's IP; a signed-in caller gets `perHour` instead of the anonymous limit. */
-export async function ctStart(d: Deps, who: string | undefined, data: { idNumber?: unknown }, perHour: number = PUBLIC_STARTS_PER_HOUR_PER_IP) {
+/** `free`: PAY app and the trusted WhatsApp channel get the tenant report at no charge. Desk and other anonymous callers still pay PRICE_TENANT_REPORT_KES. */
+export async function ctStart(d: Deps, who: string | undefined, data: { idNumber?: unknown }, perHour: number = PUBLIC_STARTS_PER_HOUR_PER_IP, free = false) {
   const now = d.now();
   await hit(d.db, `tstart:${ipOf(who)}`, perHour, 3_600_000, now, "requests from this device or account");
   const { s, p } = await profileFor(d, data.idNumber);
@@ -255,7 +256,7 @@ export async function ctStart(d: Deps, who: string | undefined, data: { idNumber
   const h = await liveHealth(d.db, p, now);
   if (h.score < MIN_HEALTH_TENANT) throw new HttpsError("failed-precondition", `Your record is not yet strong enough for a credit report (data health ${h.score}/100, needs ${MIN_HEALTH_TENANT}). It improves with recent rent payments and a longer history.`, { health: h.score, min: MIN_HEALTH_TENANT });
   if (!p.contact?.phone) throw new HttpsError("failed-precondition", "There is no mobile number on file for this ID. Ask your landlord to add your phone number in Plot Yangu.");
-  const o: Order = { orderId: rid(), kind: "tenant", state: "otp_sent", subjectKey: s.key, idLast: s.id.slice(-3), priceKes: PRICE_TENANT_REPORT_KES, createdAt: now, expiresAt: now + ORDER_TTL_MS, phoneKey: p.contact.phoneKey, phoneMasked: maskPhone(p.contact.phone), ttlAt: new Date(now + UNPAID_ORDER_TTL_MS) };
+  const o: Order = { orderId: rid(), kind: "tenant", state: "otp_sent", subjectKey: s.key, idLast: s.id.slice(-3), priceKes: free ? 0 : PRICE_TENANT_REPORT_KES, createdAt: now, expiresAt: now + ORDER_TTL_MS, phoneKey: p.contact.phoneKey, phoneMasked: maskPhone(p.contact.phone), ttlAt: new Date(now + UNPAID_ORDER_TTL_MS) };
   await save(d, o);
   try { const r = await sendOtp(d.db, { actorKey: o.orderId, scope: "credit", ownerPhone: p.contact.phone, phoneKey: p.contact.phoneKey, text: otpText }, d.otp); return { ...(await view(o)), ...r, health: h.score }; }
   catch (e) { await ordersCol(d.db).doc(o.orderId).delete().catch(() => undefined); throw toHttpsError(e); }
@@ -276,6 +277,11 @@ export async function ctVerifyOtp(d: Deps, data: { orderId?: unknown; code?: unk
     const recent = (await ordersCol(d.db).where("subjectKey", "==", o.subjectKey).limit(30).get()).docs.map((x) => x.data() as Order)
       .filter((x) => x.kind === "tenant" && x.state === "ready" && x.orderId !== o.orderId && d.now() - (x.createdAt ?? 0) < TENANT_REUSE_MS).sort((x, y) => y.createdAt - x.createdAt)[0];
     if (recent) { const reused: Order = { ...o, state: "ready", reportCode: recent.reportCode, pdfPath: recent.pdfPath, summary: recent.summary, detail: recent.detail, priceKes: 0 }; await save(d, reused); return view(reused, "You already have today's report."); }
+    if (!(o.priceKes > 0)) {   // free channel (PAY app, WhatsApp): no payment step. "paid" is what makes the generator pick the order up.
+      const { ttlAt: _ttl, ...rest } = o;
+      const freeOrder: Order = { ...rest, state: "paid", paidAt: d.now(), paidReference: "FREE", error: null }; await save(d, freeOrder);
+      return view(freeOrder, "Verified. Your report is being prepared.");
+    }
     const next: Order = { ...o, state: "payment_required" }; await save(d, next);
     return view(next, `Verified. The report costs KES ${o.priceKes}.`);
   }
