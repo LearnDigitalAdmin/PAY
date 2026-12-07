@@ -64,7 +64,9 @@ export {
   lwTranscriptList, lwBotApi,
 } from "./landlordWatch";
 import { settleTranscriptPayment, failTranscriptPayment } from "./landlordWatch/payments";
+import { settleCreditPayment, failCreditPayment } from "./credit/payments";
 // Compliance reports (MRI working paper, annual rental income summary): KES 200 or one free per property per month on Business+.
+export * from "./credit";   // rental credit screening: ledger triggers, landlord screening (KES 100), tenant report (KES 200), signed reports
 export { crQuote, crOrder, crCheckout, crStatus, crList, crServerApi, jobCrScheduler } from "./compliance";
 // PMS agent accounts: the account holder's own plan + SMS payments (read-only callable).
 export { pmsAccountingBilling } from "./pmsAccounting";
@@ -1924,6 +1926,11 @@ export const paystackCallback = onRequest({
         await settleTranscriptPayment(db, reference, data, metadata);
       }
 
+      // ── Credit screening (KES 100) and tenant credit report (KES 200), company revenue ──
+      else if (reference.startsWith("CSP_") || reference.startsWith("CTP_")) {
+        await settleCreditPayment(db, reference, data, metadata);
+      }
+
       // ── Compliance report (KES 200, company revenue; desk reports use CYBER_DSK_) ──
       else if (reference.startsWith("CRP_")) {
         await settleReportPayment(db, reference, data, metadata);
@@ -2035,6 +2042,8 @@ export const paystackCallback = onRequest({
         await admin.firestore().collection("lmmx_payments").doc(reference).update({ status: "failed", error: String(data.gateway_response ?? "").slice(0, 200) }).catch(() => undefined);
       } else if (reference.startsWith("LWT_")) {
         await failTranscriptPayment(db, reference, data.gateway_response);
+      } else if (reference.startsWith("CSP_") || reference.startsWith("CTP_")) {
+        await failCreditPayment(db, reference, data.gateway_response);
       } else if (reference.startsWith("CRP_")) {
         await failReportPayment(db, reference, data.gateway_response);
       } else if (chargeType === "sms_topup" || reference.startsWith("SMS_")) {
