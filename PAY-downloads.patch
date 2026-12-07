@@ -1,0 +1,26 @@
+diff --git a/functions/src/lease/index.ts b/functions/src/lease/index.ts
+index afb51bd..8447ae5 100644
+--- a/functions/src/lease/index.ts
++++ b/functions/src/lease/index.ts
+@@ -262,7 +262,7 @@ export const leaseLink = onRequest({ region: "us-central1", memory: "256MiB", ma
+   const file = admin.storage().bucket().file(String(s.path));
+   if (!(await file.exists())[0]) { res.status(404).send("Document not available"); return; }
+   ref.update({ clicks: admin.firestore.FieldValue.increment(1) }).catch(() => undefined);
+-  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="lease-${m[1]}.pdf"`, "Cache-Control": "private, max-age=300" });
++  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "1" ? "attachment" : "inline"}; filename="lease-${m[1]}.pdf"`, "Cache-Control": "private, no-store" });
+   file.createReadStream().on("error", () => { if (!res.headersSent) res.status(500).end(); }).pipe(res);
+ });
+ 
+diff --git a/src/LeaseCard.tsx b/src/LeaseCard.tsx
+index ded18e9..af92f35 100644
+--- a/src/LeaseCard.tsx
++++ b/src/LeaseCard.tsx
+@@ -46,7 +46,7 @@ const LeaseCard: React.FC = () => {
+               <span className={`text-xs px-2 py-1 rounded-full ${tone[l.status] || ''}`}>{label[l.status] || l.status}{l.status !== 'expired' && l.daysLeft <= 60 ? ` (${l.daysLeft}d)` : ''}</span>
+             </div>
+             <div className="flex flex-wrap gap-2 mt-3">
+-              <a href={l.link} target="_blank" rel="noreferrer" className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white">Download PDF</a>
++              <a href={`${l.link}${String(l.link).includes('?') ? '&' : '?'}dl=1`} rel="noreferrer" className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white">Download PDF</a>
+               {(['renew', 'extend', 'moveout'] as Kind[]).filter((k) => !(l.status === 'expired' && k !== 'renew') && !pending.some((p) => p.kind === k)).map((k) => (
+                 <button key={k} onClick={() => { setForm({ leaseId: l.id, kind: k }); setMsg(''); }} className="px-3 py-1.5 text-sm rounded border">{k === 'moveout' ? 'Request move-out' : k === 'renew' ? 'Renew' : 'Extend'}</button>
+               ))}

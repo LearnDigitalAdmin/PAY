@@ -262,7 +262,7 @@ export const leaseLink = onRequest({ region: "us-central1", memory: "256MiB", ma
   const file = admin.storage().bucket().file(String(s.path));
   if (!(await file.exists())[0]) { res.status(404).send("Document not available"); return; }
   ref.update({ clicks: admin.firestore.FieldValue.increment(1) }).catch(() => undefined);
-  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="lease-${m[1]}.pdf"`, "Cache-Control": "private, max-age=300" });
+  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "1" ? "attachment" : "inline"}; filename="lease-${m[1]}.pdf"`, "Cache-Control": "private, no-store" });
   file.createReadStream().on("error", () => { if (!res.headersSent) res.status(500).end(); }).pipe(res);
 });
 

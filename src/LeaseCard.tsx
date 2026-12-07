@@ -46,7 +46,7 @@ const LeaseCard: React.FC = () => {
               <span className={`text-xs px-2 py-1 rounded-full ${tone[l.status] || ''}`}>{label[l.status] || l.status}{l.status !== 'expired' && l.daysLeft <= 60 ? ` (${l.daysLeft}d)` : ''}</span>
             </div>
             <div className="flex flex-wrap gap-2 mt-3">
-              <a href={l.link} target="_blank" rel="noreferrer" className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white">Download PDF</a>
+              <a href={`${l.link}${String(l.link).includes('?') ? '&' : '?'}dl=1`} rel="noreferrer" className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white">Download PDF</a>
               {(['renew', 'extend', 'moveout'] as Kind[]).filter((k) => !(l.status === 'expired' && k !== 'renew') && !pending.some((p) => p.kind === k)).map((k) => (
                 <button key={k} onClick={() => { setForm({ leaseId: l.id, kind: k }); setMsg(''); }} className="px-3 py-1.5 text-sm rounded border">{k === 'moveout' ? 'Request move-out' : k === 'renew' ? 'Renew' : 'Extend'}</button>
               ))}
