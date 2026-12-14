@@ -19,6 +19,8 @@ import { HO_OFFICE_ID } from "../pmsMultiUser/types";
 import { checkSafaricomPhone } from "../phone/safaricom";
 import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "../desk/paystack";
 import { agreementHtml, type Brand } from "./agreementHtml";
+import { BRAND_LOGOS } from "../credit/brandAssets";
+import { docFileName } from "../lease/fileName";
 import { commitCut, planCut, type CutPlan, type Deduction } from "./deductions";
 
 const RECS = "pmsLandlords", LEDGER = "pmsLandlordLedger", PAYOUTS = "pmsLandlordPayouts", LINKS = "leaseLinks", NOTICES = "lwNotices";
@@ -39,14 +41,17 @@ const num = (v: unknown, lo: number, hi: number, d: number): number => { const n
 const today = (): string => new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
 
 // ---- PDF: A4, SAMUHIA footer centred on every page (Chromium, same stack as the other PDFs) ------------------------------
+const FOOT_IMG = (k: "plotYangu" | "samuhia") => `<img style="height:20px;vertical-align:middle" src="data:image/png;base64,${BRAND_LOGOS[k].png}"/>`;
+// Same footer as receipts: "Powered by [Plot Yangu] a Samuhia product [Samuhia]" + page x of y, every page.
+const FOOTER_HTML = `<div style="width:100%;text-align:center;font-family:Arial,sans-serif;font-size:8px;color:#64748b;padding:0 16mm"><span>Powered by</span> ${FOOT_IMG("plotYangu")} <span>a Samuhia product</span> ${FOOT_IMG("samuhia")} <span>&nbsp;|&nbsp; samuhia.co.ke &nbsp;|&nbsp; Page <span class="pageNumber"></span> of <span class="totalPages"></span></span></div>`;
 async function agreementPdf(html: string): Promise<Buffer> {
   const [{ default: puppeteer }, { default: chromium }] = await Promise.all([import("puppeteer-core"), import("@sparticuz/chromium")]);
   const browser = await puppeteer.launch({ args: [...chromium.args, "--font-render-hinting=none"], executablePath: await chromium.executablePath(), headless: true });
   try {
     const page = await browser.newPage(); await page.setContent(html, { waitUntil: "load", timeout: 30_000 });
     const pdf = await page.pdf({
-      format: "A4", printBackground: true, displayHeaderFooter: true, headerTemplate: "<span></span>",
-      footerTemplate: `<div style="width:100%;text-align:center;font-family:Arial,sans-serif;font-size:8px;color:#64748b"><b style="letter-spacing:2px;color:#334155">SAMUHIA</b> &middot; Powered by Samuhia &middot; samuhia.co.ke &nbsp;|&nbsp; Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>`,
+      format: "A4", printBackground: true, displayHeaderFooter: true, headerTemplate: "<span></span>", preferCSSPageSize: false,
+      footerTemplate: FOOTER_HTML,
       margin: { top: "16mm", bottom: "20mm", left: "16mm", right: "16mm" },
     });
     return Buffer.from(pdf);
@@ -108,6 +113,7 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
   const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data() ?? {};
   const html = agreementHtml({
     ref: rec.agreementRef, date: today(), brand, agency: { name: internal ? "Samuhia" : agencyName, phone: root.phone, email: root.email, address: rec.brand?.address || root.address },
+    defaultLogo: `data:image/png;base64,${BRAND_LOGOS.plotYangu.png}`,
     landlord: rec.landlord, property: { id: rec.propertyId, pid: prop.ownerId, name: rec.propertyName, address: rec.propertyAddress || prop.address, units: prop.maxUnits },
     mode: rec.mode, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
     payout: { channel: rec.payout.label, accountMasked: maskAcct(rec.payout.accountNumber), accountName: rec.payout.accountName }, settlement: rec.settlement,
@@ -119,6 +125,9 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
   let code: string = rec.shortCode ?? "";
   if (!code) for (let i = 0; i < 5 && !code; i++) { const c = newCode(); try { await db.doc(`${LINKS}/${c}`).create({ code: c, kind: "landlordAgreement", rootId: rec.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; } }
   if (!code) throw new HttpsError("internal", "Could not allocate a link.");
+  // Download name: agency + landlord agreement + property + ref (never "lease-xxxx").
+  const filename = docFileName(internal ? "Samuhia" : agencyName, "Landlord-Management-Agreement", rec.propertyName, rec.agreementRef);
+  await db.doc(`${LINKS}/${code}`).update({ filename, kind: "landlordAgreement" }).catch(() => undefined);
   return { link: `${LINK_BASE}/${code}`, code };
 }
 const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };

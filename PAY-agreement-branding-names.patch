@@ -1,0 +1,122 @@
+diff --git a/functions/src/landlordMgmt/agreementHtml.ts b/functions/src/landlordMgmt/agreementHtml.ts
+index 23df16e..962ef53 100644
+--- a/functions/src/landlordMgmt/agreementHtml.ts
++++ b/functions/src/landlordMgmt/agreementHtml.ts
+@@ -9,6 +9,8 @@ export interface AgreementInput {
+   payout: { channel: string; accountMasked: string; accountName?: string };
+   settlement: { collectByDay: number; settleWithinDays?: number; settleOnDay?: number };
+   deductions: { label: string; totalMinor: number }[]; extraTerms?: string;
++  /** Plot Yangu logo (data: URI) used in the letterhead when the agency has no logo of its own. */
++  defaultLogo?: string;
+ }
+ const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c] as string));
+ const kes = (m: number): string => `KES ${(m / 100).toLocaleString("en-KE", { minimumFractionDigits: m % 100 ? 2 : 0 })}`;
+@@ -90,10 +92,12 @@ export function agreementHtml(a: AgreementInput): string {
+       ...(a.extraTerms ? [`<b>Special terms:</b> ${esc(a.extraTerms)}`] : [])]],
+   ];
+   const body = arts.map(([t, ps], i) => `<section><h3>${i + 1}. ${esc(t)}</h3>${ps.map((p, j) => `<p><span class="n">${i + 1}.${j + 1}</span>${p}</p>`).join("")}</section>`).join("");
+-  const head = a.brand.logo && /^data:image\/(png|jpeg|webp);base64,/.test(a.brand.logo) ? `<img class="logo" src="${a.brand.logo}"/>` : "";
++  const okLogo = (u?: string): u is string => !!u && /^data:image\/(png|jpeg|webp);base64,/.test(u);
++  const logoSrc = okLogo(a.brand.logo) ? a.brand.logo : okLogo(a.defaultLogo) ? a.defaultLogo : "";
++  const head = logoSrc ? `<img class="logo" src="${logoSrc}"/>` : "";
+   const sign = (role: string, name: string) => `<div class="sig"><b>${role}</b><div class="line"></div><div>Name: ${esc(name)}</div><div>ID/Reg No.: ${role === "THE LANDLORD" ? esc(a.landlord.idNo || "______________") : "______________"}</div><div>Date: ______________</div></div>`;
+   return `<!doctype html><html><head><meta charset="utf-8"><style>
+-@page{size:A4}*{box-sizing:border-box}body{font:10.5pt/1.5 "Times New Roman",Georgia,serif;color:#111;margin:0}
++*{box-sizing:border-box}body{font:10.5pt/1.5 "Times New Roman",Georgia,serif;color:#111;margin:0}
+ .hd{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid ${accent};padding-bottom:8px;margin-bottom:14px}.logo{max-height:56px;max-width:180px}
+ .hd .nm{font:700 15pt Arial,sans-serif;color:${accent}}.hd .ct{font:8.5pt Arial,sans-serif;color:#444;text-align:right}
+ h1{font:700 17pt Arial,sans-serif;text-align:center;color:${accent};margin:10px 0 2px;letter-spacing:.5px}.sub{text-align:center;color:#444;margin-bottom:12px;font-size:9.5pt}
+diff --git a/functions/src/landlordMgmt/index.ts b/functions/src/landlordMgmt/index.ts
+index c102f75..452e15a 100644
+--- a/functions/src/landlordMgmt/index.ts
++++ b/functions/src/landlordMgmt/index.ts
+@@ -19,6 +19,8 @@ import { HO_OFFICE_ID } from "../pmsMultiUser/types";
+ import { checkSafaricomPhone } from "../phone/safaricom";
+ import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "../desk/paystack";
+ import { agreementHtml, type Brand } from "./agreementHtml";
++import { BRAND_LOGOS } from "../credit/brandAssets";
++import { docFileName } from "../lease/fileName";
+ import { commitCut, planCut, type CutPlan, type Deduction } from "./deductions";
+ 
+ const RECS = "pmsLandlords", LEDGER = "pmsLandlordLedger", PAYOUTS = "pmsLandlordPayouts", LINKS = "leaseLinks", NOTICES = "lwNotices";
+@@ -39,14 +41,17 @@ const num = (v: unknown, lo: number, hi: number, d: number): number => { const n
+ const today = (): string => new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
+ 
+ // ---- PDF: A4, SAMUHIA footer centred on every page (Chromium, same stack as the other PDFs) ------------------------------
++const FOOT_IMG = (k: "plotYangu" | "samuhia") => `<img style="height:20px;vertical-align:middle" src="data:image/png;base64,${BRAND_LOGOS[k].png}"/>`;
++// Same footer as receipts: "Powered by [Plot Yangu] a Samuhia product [Samuhia]" + page x of y, every page.
++const FOOTER_HTML = `<div style="width:100%;text-align:center;font-family:Arial,sans-serif;font-size:8px;color:#64748b;padding:0 16mm"><span>Powered by</span> ${FOOT_IMG("plotYangu")} <span>a Samuhia product</span> ${FOOT_IMG("samuhia")} <span>&nbsp;|&nbsp; samuhia.co.ke &nbsp;|&nbsp; Page <span class="pageNumber"></span> of <span class="totalPages"></span></span></div>`;
+ async function agreementPdf(html: string): Promise<Buffer> {
+   const [{ default: puppeteer }, { default: chromium }] = await Promise.all([import("puppeteer-core"), import("@sparticuz/chromium")]);
+   const browser = await puppeteer.launch({ args: [...chromium.args, "--font-render-hinting=none"], executablePath: await chromium.executablePath(), headless: true });
+   try {
+     const page = await browser.newPage(); await page.setContent(html, { waitUntil: "load", timeout: 30_000 });
+     const pdf = await page.pdf({
+-      format: "A4", printBackground: true, displayHeaderFooter: true, headerTemplate: "<span></span>",
+-      footerTemplate: `<div style="width:100%;text-align:center;font-family:Arial,sans-serif;font-size:8px;color:#64748b"><b style="letter-spacing:2px;color:#334155">SAMUHIA</b> &middot; Powered by Samuhia &middot; samuhia.co.ke &nbsp;|&nbsp; Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>`,
++      format: "A4", printBackground: true, displayHeaderFooter: true, headerTemplate: "<span></span>", preferCSSPageSize: false,
++      footerTemplate: FOOTER_HTML,
+       margin: { top: "16mm", bottom: "20mm", left: "16mm", right: "16mm" },
+     });
+     return Buffer.from(pdf);
+@@ -108,6 +113,7 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
+   const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data() ?? {};
+   const html = agreementHtml({
+     ref: rec.agreementRef, date: today(), brand, agency: { name: internal ? "Samuhia" : agencyName, phone: root.phone, email: root.email, address: rec.brand?.address || root.address },
++    defaultLogo: `data:image/png;base64,${BRAND_LOGOS.plotYangu.png}`,
+     landlord: rec.landlord, property: { id: rec.propertyId, pid: prop.ownerId, name: rec.propertyName, address: rec.propertyAddress || prop.address, units: prop.maxUnits },
+     mode: rec.mode, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
+     payout: { channel: rec.payout.label, accountMasked: maskAcct(rec.payout.accountNumber), accountName: rec.payout.accountName }, settlement: rec.settlement,
+@@ -119,6 +125,9 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
+   let code: string = rec.shortCode ?? "";
+   if (!code) for (let i = 0; i < 5 && !code; i++) { const c = newCode(); try { await db.doc(`${LINKS}/${c}`).create({ code: c, kind: "landlordAgreement", rootId: rec.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; } }
+   if (!code) throw new HttpsError("internal", "Could not allocate a link.");
++  // Download name: agency + landlord agreement + property + ref (never "lease-xxxx").
++  const filename = docFileName(internal ? "Samuhia" : agencyName, "Landlord-Management-Agreement", rec.propertyName, rec.agreementRef);
++  await db.doc(`${LINKS}/${code}`).update({ filename, kind: "landlordAgreement" }).catch(() => undefined);
+   return { link: `${LINK_BASE}/${code}`, code };
+ }
+ const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };
+diff --git a/functions/src/lease/fileName.ts b/functions/src/lease/fileName.ts
+new file mode 100644
+index 0000000..358eec7
+--- /dev/null
++++ b/functions/src/lease/fileName.ts
+@@ -0,0 +1,4 @@
++// Human, relatable PDF names for downloads: "Tenancy-Agreement-Jane-Wanjiku-A12-LSE-3F9K2A.pdf". Pure.
++const part = (s: unknown, max = 30): string => String(s ?? "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9 ._-]/g, "").trim().replace(/[\s._]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, max);
++export const docFileName = (...parts: unknown[]): string => (parts.map((p) => part(p)).filter(Boolean).join("-") || "Document") + ".pdf";
++export const dispositionName = (name: string): string => `filename="${name.replace(/[^\x20-\x7e]/g, "").replace(/"/g, "")}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+diff --git a/functions/src/lease/index.ts b/functions/src/lease/index.ts
+index 8447ae5..10ecba1 100644
+--- a/functions/src/lease/index.ts
++++ b/functions/src/lease/index.ts
+@@ -5,6 +5,7 @@
+ //   leaseLink  (public)  pay.samuhia.co.ke/l/<code>  -> streams the PDF (hosting rewrite, us-central1)
+ //   jobLeaseReminders    daily 08:00 Nairobi: expire + SMS tenant and agent/landlord at 60 / 30 / 7 days
+ // Collections (top level, admin-only; no client rules needed): pmsLeases, pmsLeaseRequests, leaseLinks.
++import { docFileName, dispositionName } from "./fileName";
+ import * as admin from "firebase-admin";
+ import { randomInt } from "crypto";
+ import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
+@@ -141,9 +142,10 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
+       let code: string = l.shortCode ?? "";
+       if (!code) for (let i = 0; i < 5 && !code; i++) {
+         const c = newCode();
+-        try { await db.doc(`${LINKS}/${c}`).create({ code: c, leaseId: l.id, rootId: a.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; }
++        try { await db.doc(`${LINKS}/${c}`).create({ code: c, kind: "lease", leaseId: l.id, rootId: a.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; }
+       }
+       if (!code) throw new HttpsError("internal", "Could not allocate a link.");
++      db.doc(`${LINKS}/${code}`).update({ filename: docFileName("Tenancy-Agreement", l.tenantName, l.unitNumber, `LSE-${String(l.id).slice(0, 6).toUpperCase()}`) }).catch(() => undefined);
+       const first_ = !l.issuedAt; const at = nowIso(); const days = daysUntil(l.endDate);
+       const status = days < 0 ? "expired" : days <= REMINDER_DAYS[0] ? "expiring" : "active";
+       await ref.update({ status, shortCode: code, pdfPath: path, pdfStale: false, issuedAt: l.issuedAt ?? at, reissuedAt: at, updatedAt: at });
+@@ -262,7 +264,7 @@ export const leaseLink = onRequest({ region: "us-central1", memory: "256MiB", ma
+   const file = admin.storage().bucket().file(String(s.path));
+   if (!(await file.exists())[0]) { res.status(404).send("Document not available"); return; }
+   ref.update({ clicks: admin.firestore.FieldValue.increment(1) }).catch(() => undefined);
+-  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "1" ? "attachment" : "inline"}; filename="lease-${m[1]}.pdf"`, "Cache-Control": "private, no-store" });
++  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "1" ? "attachment" : "inline"}; ${dispositionName(typeof s.filename === "string" && s.filename ? s.filename : s.kind === "landlordAgreement" ? `Landlord-Management-Agreement-${m[1]}.pdf` : `Tenancy-Agreement-${m[1]}.pdf`)}`, "Cache-Control": "private, no-store" });
+   file.createReadStream().on("error", () => { if (!res.headersSent) res.status(500).end(); }).pipe(res);
+ });
+ 

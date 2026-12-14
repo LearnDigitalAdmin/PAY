@@ -5,6 +5,7 @@
 //   leaseLink  (public)  pay.samuhia.co.ke/l/<code>  -> streams the PDF (hosting rewrite, us-central1)
 //   jobLeaseReminders    daily 08:00 Nairobi: expire + SMS tenant and agent/landlord at 60 / 30 / 7 days
 // Collections (top level, admin-only; no client rules needed): pmsLeases, pmsLeaseRequests, leaseLinks.
+import { docFileName, dispositionName } from "./fileName";
 import * as admin from "firebase-admin";
 import { randomInt } from "crypto";
 import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
@@ -141,9 +142,10 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
       let code: string = l.shortCode ?? "";
       if (!code) for (let i = 0; i < 5 && !code; i++) {
         const c = newCode();
-        try { await db.doc(`${LINKS}/${c}`).create({ code: c, leaseId: l.id, rootId: a.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; }
+        try { await db.doc(`${LINKS}/${c}`).create({ code: c, kind: "lease", leaseId: l.id, rootId: a.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; }
       }
       if (!code) throw new HttpsError("internal", "Could not allocate a link.");
+      db.doc(`${LINKS}/${code}`).update({ filename: docFileName("Tenancy-Agreement", l.tenantName, l.unitNumber, `LSE-${String(l.id).slice(0, 6).toUpperCase()}`) }).catch(() => undefined);
       const first_ = !l.issuedAt; const at = nowIso(); const days = daysUntil(l.endDate);
       const status = days < 0 ? "expired" : days <= REMINDER_DAYS[0] ? "expiring" : "active";
       await ref.update({ status, shortCode: code, pdfPath: path, pdfStale: false, issuedAt: l.issuedAt ?? at, reissuedAt: at, updatedAt: at });
@@ -262,7 +264,7 @@ export const leaseLink = onRequest({ region: "us-central1", memory: "256MiB", ma
   const file = admin.storage().bucket().file(String(s.path));
   if (!(await file.exists())[0]) { res.status(404).send("Document not available"); return; }
   ref.update({ clicks: admin.firestore.FieldValue.increment(1) }).catch(() => undefined);
-  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "1" ? "attachment" : "inline"}; filename="lease-${m[1]}.pdf"`, "Cache-Control": "private, no-store" });
+  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "1" ? "attachment" : "inline"}; ${dispositionName(typeof s.filename === "string" && s.filename ? s.filename : s.kind === "landlordAgreement" ? `Landlord-Management-Agreement-${m[1]}.pdf` : `Tenancy-Agreement-${m[1]}.pdf`)}`, "Cache-Control": "private, no-store" });
   file.createReadStream().on("error", () => { if (!res.headersSent) res.status(500).end(); }).pipe(res);
 });
 

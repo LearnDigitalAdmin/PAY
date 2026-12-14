@@ -9,6 +9,8 @@ export interface AgreementInput {
   payout: { channel: string; accountMasked: string; accountName?: string };
   settlement: { collectByDay: number; settleWithinDays?: number; settleOnDay?: number };
   deductions: { label: string; totalMinor: number }[]; extraTerms?: string;
+  /** Plot Yangu logo (data: URI) used in the letterhead when the agency has no logo of its own. */
+  defaultLogo?: string;
 }
 const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c] as string));
 const kes = (m: number): string => `KES ${(m / 100).toLocaleString("en-KE", { minimumFractionDigits: m % 100 ? 2 : 0 })}`;
@@ -90,10 +92,12 @@ export function agreementHtml(a: AgreementInput): string {
       ...(a.extraTerms ? [`<b>Special terms:</b> ${esc(a.extraTerms)}`] : [])]],
   ];
   const body = arts.map(([t, ps], i) => `<section><h3>${i + 1}. ${esc(t)}</h3>${ps.map((p, j) => `<p><span class="n">${i + 1}.${j + 1}</span>${p}</p>`).join("")}</section>`).join("");
-  const head = a.brand.logo && /^data:image\/(png|jpeg|webp);base64,/.test(a.brand.logo) ? `<img class="logo" src="${a.brand.logo}"/>` : "";
+  const okLogo = (u?: string): u is string => !!u && /^data:image\/(png|jpeg|webp);base64,/.test(u);
+  const logoSrc = okLogo(a.brand.logo) ? a.brand.logo : okLogo(a.defaultLogo) ? a.defaultLogo : "";
+  const head = logoSrc ? `<img class="logo" src="${logoSrc}"/>` : "";
   const sign = (role: string, name: string) => `<div class="sig"><b>${role}</b><div class="line"></div><div>Name: ${esc(name)}</div><div>ID/Reg No.: ${role === "THE LANDLORD" ? esc(a.landlord.idNo || "______________") : "______________"}</div><div>Date: ______________</div></div>`;
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-@page{size:A4}*{box-sizing:border-box}body{font:10.5pt/1.5 "Times New Roman",Georgia,serif;color:#111;margin:0}
+*{box-sizing:border-box}body{font:10.5pt/1.5 "Times New Roman",Georgia,serif;color:#111;margin:0}
 .hd{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid ${accent};padding-bottom:8px;margin-bottom:14px}.logo{max-height:56px;max-width:180px}
 .hd .nm{font:700 15pt Arial,sans-serif;color:${accent}}.hd .ct{font:8.5pt Arial,sans-serif;color:#444;text-align:right}
 h1{font:700 17pt Arial,sans-serif;text-align:center;color:${accent};margin:10px 0 2px;letter-spacing:.5px}.sub{text-align:center;color:#444;margin-bottom:12px;font-size:9.5pt}
