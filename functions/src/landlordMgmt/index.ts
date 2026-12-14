@@ -1,0 +1,275 @@
+// Landlord management for agencies (legacy managed customers + direct pay).
+//   pmsLandlord (staff)  save | get | list | addDeduction | cancelDeduction | payout
+//   save   = landlord details + Paystack payout setup + the landlord management agreement (PDF via headless Chromium, SMS with link)
+//   hooks  = planLandlordSplit (called by desk/rentCharge.ts to size the split) and onLandlordRentPaid (called by handleAgentPayment)
+//   jobLandlordPayouts = daily 10:00, remits collected rent to landlords in Agency Collection mode on their settlement rule
+// Collections (server-only): pmsLandlords/{root}_{property}, pmsLandlordLedger/{reference}, pmsLandlordPayouts, lwNotices; links reuse leaseLinks.
+import * as admin from "firebase-admin";
+import axios from "axios";
+import { randomInt } from "crypto";
+import { HttpsError, onCall } from "firebase-functions/v2/https";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
+import { JOB_QUEUE } from "../scheduler/jobOptions";
+import { BUNDLE_SECRETS } from "../secretsBundle";
+import { actorRef, forbidden, requireRole, resolveActor, str } from "../pmsMultiUser/authz";
+import { auditEntry } from "../pmsMultiUser/audit";
+import { nowIso, refundTokens, reserveTokens, sendSms } from "../pmsMultiUser/notify";
+import { HO_OFFICE_ID } from "../pmsMultiUser/types";
+import { checkSafaricomPhone } from "../phone/safaricom";
+import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "../desk/paystack";
+import { agreementHtml, type Brand } from "./agreementHtml";
+import { commitCut, planCut, type CutPlan, type Deduction } from "./deductions";
+
+const RECS = "pmsLandlords", LEDGER = "pmsLandlordLedger", PAYOUTS = "pmsLandlordPayouts", LINKS = "leaseLinks", NOTICES = "lwNotices";
+const LINK_BASE = (process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l").replace(/\/+$/, "");
+const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+const STAFF = ["owner", "office_admin", "manager", "agent"] as const;
+const MANAGE = ["owner", "office_admin", "manager"] as const;
+const MIN_AGENCY_MINOR = 100;   // KES 1 always stays with the agency side of a direct split (Paystack needs every share > 0)
+type Rec = Record<string, any>;
+const hdr = () => ({ Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, "Content-Type": "application/json" });
+export const recKey = (rootId: string, propertyId: string | number): string => `${rootId}_${propertyId}`;
+const smsCredits = (m: string): number => Math.max(1, Math.ceil(m.length / 144));
+const first = (n: string): string => (String(n || "").trim().split(/\s+/)[0] || "there").slice(0, 20);
+const kes = (minor: number): string => `KES ${(minor / 100).toLocaleString("en-KE", { maximumFractionDigits: 2 })}`;
+const maskAcct = (n: string): string => (n.length <= 4 ? n : `${n.slice(0, 4)}***${n.slice(-3)}`);
+const newCode = (): string => Array.from({ length: 7 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
+const num = (v: unknown, lo: number, hi: number, d: number): number => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+const today = (): string => new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
+
+// ---- PDF: A4, SAMUHIA footer centred on every page (Chromium, same stack as the other PDFs) ------------------------------
+async function agreementPdf(html: string): Promise<Buffer> {
+  const [{ default: puppeteer }, { default: chromium }] = await Promise.all([import("puppeteer-core"), import("@sparticuz/chromium")]);
+  const browser = await puppeteer.launch({ args: [...chromium.args, "--font-render-hinting=none"], executablePath: await chromium.executablePath(), headless: true });
+  try {
+    const page = await browser.newPage(); await page.setContent(html, { waitUntil: "load", timeout: 30_000 });
+    const pdf = await page.pdf({
+      format: "A4", printBackground: true, displayHeaderFooter: true, headerTemplate: "<span></span>",
+      footerTemplate: `<div style="width:100%;text-align:center;font-family:Arial,sans-serif;font-size:8px;color:#64748b"><b style="letter-spacing:2px;color:#334155">SAMUHIA</b> &middot; Powered by Samuhia &middot; samuhia.co.ke &nbsp;|&nbsp; Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>`,
+      margin: { top: "16mm", bottom: "20mm", left: "16mm", right: "16mm" },
+    });
+    return Buffer.from(pdf);
+  } finally { await browser.close(); }
+}
+
+// ---- Paystack: payout subaccount (direct pay) + transfer recipient (remittance) -------------------------------------------
+function payoutSpec(p: Rec): { bank: string; type: "mobile_money" | "kepss"; acct: string; label: string } {
+  const ch = String(p.channel || "mpesa").toLowerCase();
+  if (ch === "mpesa") {
+    const c = checkSafaricomPhone(p.accountNumber); if (!c.ok) throw new HttpsError("invalid-argument", "Landlord M-Pesa account must be a valid Safaricom number.");
+    return { bank: "MPESA", type: "mobile_money", acct: c.local, label: "M-Pesa" };
+  }
+  if (ch === "bank") {
+    const acct = String(p.accountNumber || "").replace(/\s+/g, ""), bank = String(p.bankCode || "");
+    if (!/^\d{6,20}$/.test(acct) || !bank) throw new HttpsError("invalid-argument", "Bank account number and bank are required.");
+    return { bank, type: "kepss", acct, label: String(p.bankName || "Bank") };
+  }
+  throw new HttpsError("invalid-argument", "Settlement must be M-Pesa or Bank (paybill is not supported).");
+}
+async function setupPayout(rec: Rec, spec: ReturnType<typeof payoutSpec>, direct: boolean): Promise<{ subaccountCode?: string; recipientCode: string }> {
+  const name = String(rec.landlord.name).slice(0, 100), ph = String(rec.landlord.phone).replace(/^\+/, "");
+  try {
+    const r = await axios.post(`${PAYSTACK_API_BASE}/transferrecipient`, { type: spec.type, name, account_number: spec.acct, bank_code: spec.bank, currency: "KES" }, { headers: hdr(), timeout: 20_000 });
+    const recipientCode = String(r.data?.data?.recipient_code ?? ""); if (!r.data?.status || !recipientCode) throw new Error(r.data?.message || "no recipient");
+    let subaccountCode: string | undefined;
+    if (direct) {
+      const s = await axios.post(`${PAYSTACK_API_BASE}/subaccount`, { business_name: `${name} (${rec.propertyName})`.slice(0, 100), settlement_bank: spec.bank, account_number: spec.acct, percentage_charge: 0, primary_contact_name: name, primary_contact_phone: ph, metadata: { rootId: rec.rootId, propertyId: rec.propertyId, kind: "landlord" } }, { headers: hdr(), timeout: 20_000 });
+      subaccountCode = String(s.data?.data?.subaccount_code ?? ""); if (!s.data?.status || !subaccountCode.startsWith("ACCT_")) throw new Error(s.data?.message || "no subaccount");
+    }
+    return { recipientCode, subaccountCode };
+  } catch (e: any) { throw new HttpsError("failed-precondition", `Paystack could not set up the landlord account: ${String(e?.response?.data?.message || e?.message || e).slice(0, 120)}`); }
+}
+
+// ---- notifications (SMS billed to the agency's pool; Landlord Watch notice; agency numbers) -----------------------------
+async function sms(db: admin.firestore.Firestore, rec: Rec, phone: string, text: string): Promise<boolean> {
+  if (!phone) return false; const n = smsCredits(text);
+  if (!(await reserveTokens(db, rec.rootId, rec.officeId || HO_OFFICE_ID, n))) return false;
+  const ok = await sendSms(phone, text, { product: "landlord", ref: rec.key });
+  if (!ok) await refundTokens(db, rec.rootId, rec.officeId || HO_OFFICE_ID, n);
+  return ok;
+}
+async function notifyAll(db: admin.firestore.Firestore, rec: Rec, landlordText: string, agencyText: string, notice: { kind: string; title: string }): Promise<void> {
+  try {
+    await sms(db, rec, rec.landlord.phone, landlordText);
+    for (const p of new Set<string>(rec.notifyPhones || [])) await sms(db, rec, p, agencyText);
+    const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data();
+    if (prop?.ownerId) await db.collection(NOTICES).add({ ownerId: prop.ownerId, rootId: rec.rootId, propertyId: String(rec.propertyId), kind: notice.kind, title: notice.title, body: landlordText, createdAt: nowIso() });
+  } catch (e) { console.error("landlord notify", (e as Error).message); }
+}
+
+// ---- agreement ------------------------------------------------------------------------------------------------------------
+async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<{ link: string; code: string }> {
+  const root = (await db.doc(`users/${rec.rootId}`).get()).data() ?? {};
+  const internal = root.internal === true;
+  const agencyName = String(root.businessName || root.companyName || root.name || "The Agency");
+  const brand: Brand = internal ? { displayName: "SAMUHIA", address: root.address, phone: root.phone, email: "sales@samuhia.co.ke", accent: "#7A3E8E" }
+    : { ...(rec.brand || {}), displayName: String(rec.brand?.displayName || agencyName) };
+  const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data() ?? {};
+  const html = agreementHtml({
+    ref: rec.agreementRef, date: today(), brand, agency: { name: internal ? "Samuhia" : agencyName, phone: root.phone, email: root.email, address: rec.brand?.address || root.address },
+    landlord: rec.landlord, property: { id: rec.propertyId, pid: prop.ownerId, name: rec.propertyName, address: rec.propertyAddress || prop.address, units: prop.maxUnits },
+    mode: rec.mode, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
+    payout: { channel: rec.payout.label, accountMasked: maskAcct(rec.payout.accountNumber), accountName: rec.payout.accountName }, settlement: rec.settlement,
+    deductions: (rec.deductions || []).filter((d: Deduction) => d.status === "open").map((d: Deduction) => ({ label: d.label, totalMinor: d.totalMinor })), extraTerms: rec.extraTerms,
+  });
+  const bytes = await agreementPdf(html);
+  const path = `landlordAgreements/${rec.rootId}/${rec.propertyId}.pdf`;
+  await admin.storage().bucket().file(path).save(bytes, { contentType: "application/pdf", resumable: false });
+  let code: string = rec.shortCode ?? "";
+  if (!code) for (let i = 0; i < 5 && !code; i++) { const c = newCode(); try { await db.doc(`${LINKS}/${c}`).create({ code: c, kind: "landlordAgreement", rootId: rec.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; } }
+  if (!code) throw new HttpsError("internal", "Could not allocate a link.");
+  return { link: `${LINK_BASE}/${code}`, code };
+}
+const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };
+
+// ---- split + payment hooks ------------------------------------------------------------------------------------------------
+export interface LandlordSplit { plan: CutPlan; direct: boolean; landlordSub?: string; landlordMinor: number; agencyMinor: number; mode: string }
+/** Called by initiateRentCharge. null = property not under a landlord agreement (normal flow). Never throws. */
+export async function planLandlordSplit(db: admin.firestore.Firestore, rootId: string, propertyId: unknown, rentMinor: number, netPayoutMinor: number): Promise<LandlordSplit | null> {
+  try {
+    if (propertyId === null || propertyId === undefined || propertyId === "") return null;
+    const r = (await db.doc(`${RECS}/${recKey(rootId, String(propertyId))}`).get()).data(); if (!r || r.status !== "active") return null;
+    const plan = planCut(rentMinor, Number(r.commissionPct) || 0, r.deductions || []);
+    if (r.mode === "direct" && typeof r.subaccountCode === "string" && r.subaccountCode.startsWith("ACCT_")) {
+      const landlordMinor = Math.max(0, Math.min(plan.landlordMinor, netPayoutMinor - MIN_AGENCY_MINOR));
+      return { plan, direct: true, landlordSub: r.subaccountCode, landlordMinor, agencyMinor: netPayoutMinor - landlordMinor, mode: "direct" };
+    }
+    return { plan, direct: false, landlordMinor: plan.landlordMinor, agencyMinor: netPayoutMinor, mode: "legacy" };
+  } catch (e) { console.error("planLandlordSplit failed - normal split used:", (e as Error).message); return null; }
+}
+
+/** Called once a rent payment is confirmed. Idempotent per reference. Commits deductions, writes the ledger, notifies. Never throws. */
+export async function onLandlordRentPaid(db: admin.firestore.Firestore, p: { reference: string; tx: Rec; arrearsKes?: number }): Promise<void> {
+  try {
+    const { reference, tx } = p; const lp = tx.landlordPlan as (LandlordSplit & { propertyId: string }) | undefined; if (!lp || !tx.agentId) return;
+    const key = recKey(String(tx.agentId), lp.propertyId);
+    const lref = db.doc(`${LEDGER}/${reference}`);
+    try { await lref.create({ reference, key, rootId: String(tx.agentId), propertyId: lp.propertyId, status: "pending", createdAt: nowIso() }); } catch (e: any) { if (e?.code === 6) return; throw e; }
+    const rref = db.doc(`${RECS}/${key}`);
+    const out = await db.runTransaction(async (t) => {
+      const r = (await t.get(rref)).data(); if (!r) return null;
+      const { deductions, takenMinor } = commitCut(r.deductions || [], lp.plan.applied);
+      t.update(rref, { deductions, updatedAt: nowIso() });
+      return { r, deductions, takenMinor };
+    });
+    if (!out) return;
+    const { r, deductions, takenMinor } = out; const c = lp.plan.commissionMinor; const net = lp.plan.rentMinor - c - takenMinor;
+    const left = deductions.filter((d) => d.status === "open").reduce((s, d) => s + d.remainingMinor, 0);
+    await lref.set({ reference, key, rootId: r.rootId, propertyId: lp.propertyId, mode: lp.mode, rentMinor: lp.plan.rentMinor, commissionMinor: c, deductionsMinor: takenMinor, landlordMinor: net, deductionsLeftMinor: left, status: lp.direct ? "settled_direct" : "owed", unit: String(tx.unitNumber || ""), createdAt: nowIso() }, { merge: true });
+    const unit = String(tx.unitNumber || (await db.doc(`users/${r.rootId}/invoices/${tx.invoiceId}`).get()).data()?.unitNumber || "");
+    const agency = String((await db.doc(`users/${r.rootId}`).get()).data()?.businessName || "Your agent");
+    const dtxt = takenMinor ? `, deductions ${kes(takenMinor)}` : "";
+    const when = lp.direct ? `${kes(net)} is settled to ${maskAcct(r.payout.accountNumber)} (about 2 business days)` : `${kes(net)} will be remitted to ${maskAcct(r.payout.accountNumber)} ${r.settlement.settleOnDay ? `by the ${r.settlement.settleOnDay}th` : `within ${r.settlement.settleWithinDays ?? 3} days`}`;
+    const lt = `${agency}: rent ${kes(lp.plan.rentMinor)} received${unit ? ` for ${unit}` : ""}, ${r.propertyName}. Commission ${kes(c)}${dtxt}. Your share: ${when}.${left ? ` Deductions still to recover: ${kes(left)}.` : ""}${p.arrearsKes ? ` Unit arrears: KES ${p.arrearsKes}.` : ""}`;
+    const at = `Rent ${kes(lp.plan.rentMinor)}${unit ? ` ${unit}` : ""} ${r.propertyName} (${r.landlord.name}). Comm ${kes(c)}${dtxt}. Landlord ${kes(net)} ${lp.direct ? "paid direct" : "owed"}.${left ? ` Ded bal ${kes(left)}.` : ""}`;
+    await notifyAll(db, r, lt, at, { kind: "rent_paid", title: "Rent received" });
+  } catch (e) { console.error("onLandlordRentPaid", p.reference, (e as Error).message); }
+}
+
+// ---- remittance (Agency Collection mode) -----------------------------------------------------------------------------------
+export async function payoutOwed(db: admin.firestore.Firestore, rec: Rec, why: string): Promise<{ paidMinor: number; count: number } | null> {
+  const snap = await db.collection(LEDGER).where("key", "==", rec.key).where("status", "==", "owed").limit(400).get();
+  const total = snap.docs.reduce((s, d) => s + (Number(d.data().landlordMinor) || 0), 0);
+  if (!snap.size || total < 100 || !rec.recipientCode) return null;
+  const ref = `LLP_${rec.propertyId}_${Date.now()}`.slice(0, 50);
+  const mark = (status: string) => { const b = db.batch(); snap.docs.forEach((d) => b.update(d.ref, { status, payoutRef: ref })); return b.commit(); };
+  await mark("paying");
+  try {
+    const r = await axios.post(`${PAYSTACK_API_BASE}/transfer`, { source: "balance", amount: total, recipient: rec.recipientCode, reference: ref, currency: "KES", reason: `Rent remittance ${rec.propertyName}`.slice(0, 90) }, { headers: hdr(), timeout: 30_000 });
+    if (!r.data?.status) throw new Error(r.data?.message || "transfer refused");
+    await mark("paid");
+    await db.collection(PAYOUTS).doc(ref).set({ ref, key: rec.key, rootId: rec.rootId, propertyId: rec.propertyId, amountMinor: total, count: snap.size, why, transferCode: r.data?.data?.transfer_code ?? null, status: r.data?.data?.status ?? "pending", createdAt: nowIso() });
+    await notifyAll(db, rec, `Rent remittance: ${kes(total)} sent to ${maskAcct(rec.payout.accountNumber)} for ${rec.propertyName}.`, `Remitted ${kes(total)} to ${rec.landlord.name} (${rec.propertyName}).`, { kind: "payout", title: "Rent remitted" });
+    return { paidMinor: total, count: snap.size };
+  } catch (e: any) {
+    await mark("owed"); throw new HttpsError("failed-precondition", `Transfer failed: ${String(e?.response?.data?.message || e?.message || e).slice(0, 120)}`);
+  }
+}
+
+// ---- staff API -------------------------------------------------------------------------------------------------------------
+export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSeconds: 180, maxInstances: 10, cors: true, secrets: BUNDLE_SECRETS },
+  async (req): Promise<Record<string, unknown>> => {
+    const db = plotDb(); const a = await resolveActor(db, req.auth); requireRole(a, ...STAFF);
+    const d = (req.data ?? {}) as Record<string, any>; const op = String(d.op ?? "");
+    const load = async (propertyId: unknown) => {
+      const key = recKey(a.rootId, str(String(propertyId ?? ""), "propertyId", 40)); const ref = db.doc(`${RECS}/${key}`); const r = (await ref.get()).data();
+      if (!r) throw new HttpsError("not-found", "No landlord record for this property."); if (a.role !== "owner" && r.officeId !== a.officeId) throw forbidden();
+      return { ref, r };
+    };
+
+    if (op === "list") {
+      const s = await db.collection(RECS).where("rootId", "==", a.rootId).limit(1000).get();
+      return { landlords: s.docs.map((x) => x.data()).filter((r) => a.role === "owner" || r.officeId === a.officeId).map(view) };
+    }
+    if (op === "get") { const { r } = await load(d.propertyId); return { landlord: view(r) }; }
+
+    requireRole(a, ...MANAGE);
+    if (op === "save") {
+      const root = (await db.doc(`users/${a.rootId}`).get()).data() ?? {};
+      if (root.accountType !== "agency") throw new HttpsError("failed-precondition", "Landlord agreements are for agency accounts.");
+      const x = (d.landlord ?? {}) as Rec; const propertyId = str(String(d.propertyId ?? ""), "propertyId", 40);
+      const prop = (await db.doc(`users/${a.rootId}/properties/${propertyId}`).get()).data() ?? {};
+      const officeId = String(d.officeId || prop.officeId || HO_OFFICE_ID); if (a.role !== "owner" && a.officeId !== officeId) throw forbidden();
+      const phone = checkSafaricomPhone(x.phone); if (!phone.ok) throw new HttpsError("invalid-argument", phone.message);
+      const key = recKey(a.rootId, propertyId); const ref = db.doc(`${RECS}/${key}`); const old = (await ref.get()).data();
+      const spec = payoutSpec(x.payout ?? {}); const mode = d.mode === "legacy" ? "legacy" : "direct";
+      const fp = `${spec.bank}|${spec.acct}|${mode}|${String(x.name)}`;
+      const keep = old && old.payoutFp === fp && old.recipientCode && (mode !== "direct" || old.subaccountCode);
+      const draft: Rec = { key, rootId: a.rootId, propertyId, officeId, propertyName: String(d.propertyName || prop.name || "Property").slice(0, 120), propertyAddress: String(d.propertyAddress || prop.address || "").slice(0, 300), landlord: { name: str(String(x.name ?? ""), "landlord name", 120), phone: phone.e164, email: String(x.email ?? "").slice(0, 120), idNo: String(x.idNo ?? "").slice(0, 30), kraPin: String(x.kraPin ?? "").slice(0, 20), address: String(x.address ?? "").slice(0, 200) } };
+      const pay = keep ? { recipientCode: old!.recipientCode, subaccountCode: old!.subaccountCode } : await setupPayout(draft, spec, mode === "direct");
+      const at = nowIso(); const deductions: Deduction[] = old?.deductions ?? [];
+      const rec: Rec = {
+        ...draft, status: "active", mode, commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
+        startDate: /^\d{4}-\d{2}-\d{2}$/.test(String(d.startDate)) ? String(d.startDate) : today(), termMonths: num(d.termMonths, 1, 120, 12), noticeDays: num(d.noticeDays, 7, 180, 60),
+        settlement: { collectByDay: num(d.settlement?.collectByDay, 1, 28, 5), ...(d.settlement?.settleOnDay ? { settleOnDay: num(d.settlement.settleOnDay, 1, 28, 10) } : { settleWithinDays: num(d.settlement?.settleWithinDays, 0, 30, 3) }) },
+        payout: { channel: String(x.payout?.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: x.payout?.bankName ?? null, accountName: String(x.payout?.accountName || x.name).slice(0, 100) },
+        payoutFp: fp, ...pay, extraTerms: String(d.extraTerms ?? "").slice(0, 1500), brand: d.brand && typeof d.brand === "object" ? { displayName: String(d.brand.displayName || "").slice(0, 80), address: String(d.brand.address || "").slice(0, 200), phone: String(d.brand.phone || "").slice(0, 30), email: String(d.brand.email || "").slice(0, 80), accent: String(d.brand.accent || "").slice(0, 7), logo: String(d.brand.logo || "").length < 300_000 ? String(d.brand.logo || "") : "" } : old?.brand ?? null,
+        notifyPhones: [...new Set<string>([...(Array.isArray(d.notifyPhones) ? d.notifyPhones : []).map((p: string) => { const c = checkSafaricomPhone(p); return c.ok ? c.e164 : ""; }), ...(root.phone && checkSafaricomPhone(root.phone).ok ? [(checkSafaricomPhone(root.phone) as any).e164] : [])].filter(Boolean))],
+        deductions: [...deductions, ...(Array.isArray(d.deductions) ? d.deductions : []).slice(0, 20).map((z: Rec, i: number): Deduction => { const m = Math.round(num(z.amount, 1, 1e8, 0) * 100); return { id: `d${Date.now().toString(36)}${i}`, label: str(String(z.label ?? "Deduction"), "label", 100), totalMinor: m, remainingMinor: m, createdAt: at, status: "open" }; }).filter((z: Deduction) => z.totalMinor > 0)],
+        version: (old?.version ?? 0) + 1, agreementRef: old?.agreementRef ?? `LMA-${propertyId}-${at.slice(2, 10).replace(/-/g, "")}`, shortCode: old?.shortCode ?? null, createdBy: old?.createdBy ?? actorRef(a), createdAt: old?.createdAt ?? at, updatedAt: at,
+      };
+      const { link, code } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
+      await ref.set(rec);
+      const au = auditEntry(db, a.rootId, { actor: actorRef(a), officeId, action: "landlord.save", entity: { kind: "landlord", id: key } as any, summary: `Landlord agreement v${rec.version} for ${rec.propertyName}` } as any); await db.batch().set(au.ref, au.data).commit();
+      const agency = String(root.businessName || root.name || "Your agent");
+      await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1). Rent and deduction alerts will come to this number.`);
+      for (const p of rec.notifyPhones) await sms(db, rec, p, `Landlord agreement for ${rec.propertyName} (${rec.landlord.name}) generated: ${link}`);
+      return { landlord: view(rec), link, smsSent: true };
+    }
+    if (op === "addDeduction" || op === "cancelDeduction") {
+      const { ref, r } = await load(d.propertyId); const at = nowIso();
+      if (op === "addDeduction") {
+        const m = Math.round(num(d.amount, 1, 1e8, 0) * 100); if (m <= 0) throw new HttpsError("invalid-argument", "Amount required.");
+        const label = str(String(d.label ?? ""), "label", 100); const item: Deduction = { id: `d${Date.now().toString(36)}`, label, totalMinor: m, remainingMinor: m, createdAt: at, status: "open" };
+        await ref.update({ deductions: [...(r.deductions || []), item], updatedAt: at });
+        await notifyAll(db, r, `${r.propertyName}: a deduction of ${kes(m)} for "${label}" will be taken from your upcoming rent payments (in instalments if a payment is too small).`, `Deduction added: ${kes(m)} "${label}" for ${r.propertyName}.`, { kind: "deduction_added", title: "Upcoming deduction" });
+        return { id: item.id };
+      }
+      await ref.update({ deductions: (r.deductions || []).map((z: Deduction) => (z.id === d.id && z.status === "open" ? { ...z, status: "cancelled" } : z)), updatedAt: at }); return { ok: true };
+    }
+    if (op === "payout") { const { r } = await load(d.propertyId); if (r.mode !== "legacy") throw new HttpsError("failed-precondition", "Direct-pay properties settle automatically."); return { result: await payoutOwed(db, r, "manual") ?? { paidMinor: 0, count: 0 } }; }
+    if (op === "owed") { const { r } = await load(d.propertyId); const s = await db.collection(LEDGER).where("key", "==", r.key).where("status", "==", "owed").limit(400).get(); return { owedMinor: s.docs.reduce((t, x) => t + (Number(x.data().landlordMinor) || 0), 0), count: s.size }; }
+    throw new HttpsError("invalid-argument", "Unknown op.");
+  });
+
+// ---- daily remittance job ---------------------------------------------------------------------------------------------------
+export async function runLandlordPayouts(db: admin.firestore.Firestore, deadlineMs = Infinity): Promise<{ checked: number; paid: number }> {
+  const day = Number(today().slice(8)); let checked = 0, paid = 0;
+  const snap = await db.collection(RECS).where("status", "==", "active").where("mode", "==", "legacy").limit(1000).get();
+  for (const s of snap.docs) {
+    if (Date.now() > deadlineMs) break; const r = s.data(); checked++;
+    try {
+      let due = r.settlement?.settleOnDay ? r.settlement.settleOnDay === day : false;
+      if (!r.settlement?.settleOnDay) {
+        const oldest = await db.collection(LEDGER).where("key", "==", r.key).where("status", "==", "owed").limit(1).get(); const at = oldest.docs[0]?.data().createdAt;
+        due = !!at && Date.now() - Date.parse(at) >= (Number(r.settlement?.settleWithinDays) || 0) * 864e5;
+      }
+      if (due && (await payoutOwed(db, r, "scheduled"))) paid++;
+    } catch (e) { console.error("landlord payout", r.key, (e as Error).message); }
+  }
+  return { checked, paid };
+}
+export const jobLandlordPayouts = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 540, memory: "512MiB", secrets: BUNDLE_SECRETS },
+  async () => { console.log("jobLandlordPayouts", await runLandlordPayouts(plotDb(), Date.now() + 480_000)); });
+void normalizeKePhone;

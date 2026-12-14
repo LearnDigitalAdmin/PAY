@@ -77,6 +77,8 @@ export const JOBS: JobDef[] = [
     what: "nightly 02:30 (or runNow): per-office and per-agent rollups for this and last month" },
   { id: "jobLeaseReminders", owner: "PAY", at: cron("0 8 * * *"), catchUpMinutes: 720, timeoutSeconds: 540,
     what: "daily 08:00: expire ended leases; SMS tenant + agent/landlord at 60/30/7 days (idempotent per threshold)" },
+  { id: "jobLandlordPayouts", owner: "PAY", at: cron("0 10 * * *"), catchUpMinutes: 720, timeoutSeconds: 540,
+    what: "daily 10:00: remit collected rent to landlords in Agency Collection mode on their settlement rule (idempotent per ledger entry)" },
   { id: "jobPmsStaleInvites", owner: "PAY", at: cron("0 7 * * 1"), catchUpMinutes: 720, timeoutSeconds: 300,
     what: "Monday 07:00: flag invites never activated after 14 days" },
 

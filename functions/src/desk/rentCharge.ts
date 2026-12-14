@@ -17,6 +17,7 @@ import { getOrCreateFlatSplit, type FlatSub } from "./split";
 import { writeDeskAudit } from "./events";
 import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "./paystack";
 import type { DeskCommission } from "./types";
+import { planLandlordSplit } from "../landlordMgmt";
 import { resolveSettlementAccount, type SettlementAccount } from "../pmsMultiUser/settlement";
 
 export interface RentChargeInput {
@@ -77,7 +78,11 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
   const fees = rentFees(rentMinor, landlord.tier, landlord.customPlatformPct);   // the platform cut follows the landlord's plan
   // An owning desk earns rentDeskSharePct of the (plan-based) convenience fee (a flat amount, paid out by the split).
   const agentMinor = ownerDesk ? Math.floor((fees.convenienceMinor * toBps(cfg.rentDeskSharePct)) / 10000) : 0;
-  const subs: FlatSub[] = [{ subaccount: landlordSub, amountMinor: fees.netPayoutMinor }];
+  // Landlord management (agency): commission + pre-agreed deductions are cut first; in direct-pay mode the landlord's net share is split straight to the landlord's own subaccount.
+  const lm = await planLandlordSplit(db, agentId, invoiceProperty, rentMinor, fees.netPayoutMinor);
+  const subs: FlatSub[] = lm?.direct && lm.landlordSub && lm.landlordMinor > 0
+    ? [{ subaccount: lm.landlordSub, amountMinor: lm.landlordMinor }, { subaccount: landlordSub, amountMinor: lm.agencyMinor }]
+    : [{ subaccount: landlordSub, amountMinor: fees.netPayoutMinor }];
   if (ownerDesk && agentMinor > 0) subs.push({ subaccount: ownerDesk.subaccountCode, amountMinor: agentMinor });
   const splitCode = await getOrCreateFlatSplit(subs, "rent", fees.chargeMinor);
 
@@ -140,6 +145,7 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   };
   if (deskCommission) txnDoc.deskCommission = deskCommission;
+  if (lm) txnDoc.landlordPlan = { ...lm, propertyId: String(invoiceProperty) };
   if (input.desk) { txnDoc.deskBatchId = input.desk.batchId; txnDoc.deskAgentId = input.desk.agentId; }
   await db.collection("transactions").doc(tx.reference).set(txnDoc);
 

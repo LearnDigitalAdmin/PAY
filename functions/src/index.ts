@@ -51,6 +51,7 @@ import { authorizeSetupAccount } from "./pmsMultiUser/setupAuth";
 import { gatePaystackRent } from "./pmsMultiUser/paystackRent";
 export * from "./pmsMultiUser";
 export { pmsLease, payLease, leaseLink, jobLeaseReminders } from "./lease";
+export { pmsLandlord, jobLandlordPayouts } from "./landlordMgmt";
 export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, jobLmmDailySweep } from "./lmm";
 export * from "./lmmx";
 import { getDeskConfig } from "./desk/config";
@@ -72,6 +73,7 @@ export { crQuote, crOrder, crCheckout, crStatus, crList, crServerApi, jobCrSched
 // PMS agent accounts: the account holder's own plan + SMS payments (read-only callable).
 export { pmsAccountingBilling } from "./pmsAccounting";
 import { settleReportPayment, failReportPayment } from "./compliance/payments";
+import { onLandlordRentPaid } from "./landlordMgmt";
 import { planDeskSmsCharge, recordSmsPurchaseEvent, releaseSmsReservationFor, releaseFirstPurchaseReservation } from "./desk/sms";
 import { landlordRentSms, tenantRentSms, settlementDate } from "./desk/rentSettlement";
 import { checkSafaricomPhone, toMsisdn } from "./phone/safaricom";
@@ -2642,6 +2644,9 @@ async function handleAgentPayment(
 
     // Payment notices (never throw; each is sent once)
     await sendRentPaymentNotices({ reference, tx, data, arrearsKes: settled?.arrears });
+
+    // Landlord management (agency): commit deductions, write the ledger, notify landlord + agency; never throws.
+    await onLandlordRentPaid(db, { reference, tx, arrearsKes: settled?.arrears });
 
     // Desk fact for a desk-initiated rent payment (transaction carries deskCommission); never throws.
     await recordRentPaymentEvent({ reference, data, transaction: transactionData });

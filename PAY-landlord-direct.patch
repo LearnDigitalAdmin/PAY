@@ -1,0 +1,591 @@
+diff --git a/functions/scripts/set-internal-account.js b/functions/scripts/set-internal-account.js
+new file mode 100644
+index 0000000..6f31093
+--- /dev/null
++++ b/functions/scripts/set-internal-account.js
+@@ -0,0 +1,23 @@
++// Marks sales@samuhia.co.ke as the INTERNAL agency account: enterprise-level access, 100,000 SMS credits, unlimited offices/staff,
++// Samuhia-branded agreements. Idempotent. Usage (from functions/, with Application Default Credentials for the project):
++//   node scripts/set-internal-account.js [--email=sales@samuhia.co.ke] [--tokens=100000] [--dry-run]
++const admin = require("firebase-admin");
++const arg = (k, d) => (process.argv.find((a) => a.startsWith(`--${k}=`)) || "").split("=")[1] || d;
++const email = arg("email", "sales@samuhia.co.ke").toLowerCase(), tokens = Number(arg("tokens", "100000")), dry = process.argv.includes("--dry-run");
++(async () => {
++  admin.initializeApp(); const db = admin.firestore();
++  let authUid = null; try { authUid = (await admin.auth().getUserByEmail(email)).uid; } catch { /* no auth user */ }
++  let ref = authUid ? db.doc(`users/${authUid}`) : null; let snap = ref ? await ref.get() : null;
++  if (!snap || !snap.exists) {
++    for (const [f, v] of [["firebaseAuthUid", authUid], ["email", email]]) { if (!v) continue; const q = await db.collection("users").where(f, "==", v).limit(2).get(); if (q.size === 1) { snap = q.docs[0]; ref = snap.ref; break; } if (q.size > 1) throw new Error(`More than one users/ doc matches ${f}=${v}; refusing to guess.`); }
++  }
++  if (!snap || !snap.exists) throw new Error(`No users/ document for ${email}. Sign up once with that email first, then re-run.`);
++  const patch = {
++    internal: true, accountType: "agency", tier: "custom", customPlatformPct: 0.15, tokens,
++    entitlements: { maxStaff: 1000, maxOffices: 1000, maxAgents: 1000, maxAccountants: 1000 },
++    subscriptionExpiry: admin.firestore.Timestamp.fromDate(new Date("2099-12-31T00:00:00Z")), updatedAt: new Date().toISOString(),
++  };
++  console.log(`${dry ? "[dry-run] " : ""}users/${ref.id}`, JSON.stringify({ ...patch, subscriptionExpiry: "2099-12-31" }));
++  if (!dry) await ref.set(patch, { merge: true });
++  console.log("done. Existing tokens were:", snap.data().tokens ?? 0);
++})().catch((e) => { console.error(e.message); process.exit(1); });
+diff --git a/functions/src/desk/rentCharge.ts b/functions/src/desk/rentCharge.ts
+index 11b0791..90c3ee9 100644
+--- a/functions/src/desk/rentCharge.ts
++++ b/functions/src/desk/rentCharge.ts
+@@ -17,6 +17,7 @@ import { getOrCreateFlatSplit, type FlatSub } from "./split";
+ import { writeDeskAudit } from "./events";
+ import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "./paystack";
+ import type { DeskCommission } from "./types";
++import { planLandlordSplit } from "../landlordMgmt";
+ import { resolveSettlementAccount, type SettlementAccount } from "../pmsMultiUser/settlement";
+ 
+ export interface RentChargeInput {
+@@ -77,7 +78,11 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
+   const fees = rentFees(rentMinor, landlord.tier, landlord.customPlatformPct);   // the platform cut follows the landlord's plan
+   // An owning desk earns rentDeskSharePct of the (plan-based) convenience fee (a flat amount, paid out by the split).
+   const agentMinor = ownerDesk ? Math.floor((fees.convenienceMinor * toBps(cfg.rentDeskSharePct)) / 10000) : 0;
+-  const subs: FlatSub[] = [{ subaccount: landlordSub, amountMinor: fees.netPayoutMinor }];
++  // Landlord management (agency): commission + pre-agreed deductions are cut first; in direct-pay mode the landlord's net share is split straight to the landlord's own subaccount.
++  const lm = await planLandlordSplit(db, agentId, invoiceProperty, rentMinor, fees.netPayoutMinor);
++  const subs: FlatSub[] = lm?.direct && lm.landlordSub && lm.landlordMinor > 0
++    ? [{ subaccount: lm.landlordSub, amountMinor: lm.landlordMinor }, { subaccount: landlordSub, amountMinor: lm.agencyMinor }]
++    : [{ subaccount: landlordSub, amountMinor: fees.netPayoutMinor }];
+   if (ownerDesk && agentMinor > 0) subs.push({ subaccount: ownerDesk.subaccountCode, amountMinor: agentMinor });
+   const splitCode = await getOrCreateFlatSplit(subs, "rent", fees.chargeMinor);
+ 
+@@ -140,6 +145,7 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
+     createdAt: admin.firestore.FieldValue.serverTimestamp(),
+   };
+   if (deskCommission) txnDoc.deskCommission = deskCommission;
++  if (lm) txnDoc.landlordPlan = { ...lm, propertyId: String(invoiceProperty) };
+   if (input.desk) { txnDoc.deskBatchId = input.desk.batchId; txnDoc.deskAgentId = input.desk.agentId; }
+   await db.collection("transactions").doc(tx.reference).set(txnDoc);
+ 
+diff --git a/functions/src/index.ts b/functions/src/index.ts
+index 71bca76..740253d 100644
+--- a/functions/src/index.ts
++++ b/functions/src/index.ts
+@@ -51,6 +51,7 @@ import { authorizeSetupAccount } from "./pmsMultiUser/setupAuth";
+ import { gatePaystackRent } from "./pmsMultiUser/paystackRent";
+ export * from "./pmsMultiUser";
+ export { pmsLease, payLease, leaseLink, jobLeaseReminders } from "./lease";
++export { pmsLandlord, jobLandlordPayouts } from "./landlordMgmt";
+ export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, jobLmmDailySweep } from "./lmm";
+ export * from "./lmmx";
+ import { getDeskConfig } from "./desk/config";
+@@ -72,6 +73,7 @@ export { crQuote, crOrder, crCheckout, crStatus, crList, crServerApi, jobCrSched
+ // PMS agent accounts: the account holder's own plan + SMS payments (read-only callable).
+ export { pmsAccountingBilling } from "./pmsAccounting";
+ import { settleReportPayment, failReportPayment } from "./compliance/payments";
++import { onLandlordRentPaid } from "./landlordMgmt";
+ import { planDeskSmsCharge, recordSmsPurchaseEvent, releaseSmsReservationFor, releaseFirstPurchaseReservation } from "./desk/sms";
+ import { landlordRentSms, tenantRentSms, settlementDate } from "./desk/rentSettlement";
+ import { checkSafaricomPhone, toMsisdn } from "./phone/safaricom";
+@@ -2643,6 +2645,9 @@ async function handleAgentPayment(
+     // Payment notices (never throw; each is sent once)
+     await sendRentPaymentNotices({ reference, tx, data, arrearsKes: settled?.arrears });
+ 
++    // Landlord management (agency): commit deductions, write the ledger, notify landlord + agency; never throws.
++    await onLandlordRentPaid(db, { reference, tx, arrearsKes: settled?.arrears });
++
+     // Desk fact for a desk-initiated rent payment (transaction carries deskCommission); never throws.
+     await recordRentPaymentEvent({ reference, data, transaction: transactionData });
+ 
+diff --git a/functions/src/landlordMgmt/agreementHtml.ts b/functions/src/landlordMgmt/agreementHtml.ts
+new file mode 100644
+index 0000000..23df16e
+--- /dev/null
++++ b/functions/src/landlordMgmt/agreementHtml.ts
+@@ -0,0 +1,126 @@
++// Landlord Management Agreement (agency <-> landlord) as print-ready HTML. All figures are filled in; the page footer
++// ("Powered by SAMUHIA", centred, every page) is added by the PDF renderer. Pure: no imports.
++export interface Brand { displayName: string; address?: string; phone?: string; email?: string; accent?: string; logo?: string; whiteLabel?: boolean }
++export interface AgreementInput {
++  ref: string; date: string; brand: Brand; agency: { name: string; phone?: string; email?: string; address?: string };
++  landlord: { name: string; phone: string; email?: string; idNo?: string; kraPin?: string; address?: string };
++  property: { id: string | number; pid?: string; name: string; address?: string; units?: number };
++  mode: "direct" | "legacy"; commissionPct: number; startDate: string; termMonths: number; noticeDays: number;
++  payout: { channel: string; accountMasked: string; accountName?: string };
++  settlement: { collectByDay: number; settleWithinDays?: number; settleOnDay?: number };
++  deductions: { label: string; totalMinor: number }[]; extraTerms?: string;
++}
++const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c] as string));
++const kes = (m: number): string => `KES ${(m / 100).toLocaleString("en-KE", { minimumFractionDigits: m % 100 ? 2 : 0 })}`;
++const ord = (n: number): string => `${n}${[, "st", "nd", "rd"][((n % 100) - 20) % 10] || [, "st", "nd", "rd"][n % 100] || "th"}`;
++const fmtD = (iso: string): string => { const d = new Date(iso + "T00:00:00Z"); return Number.isNaN(+d) ? iso : d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }); };
++
++export function agreementHtml(a: AgreementInput): string {
++  const accent = /^#[0-9a-f]{6}$/i.test(a.brand.accent || "") ? (a.brand.accent as string) : "#1f3a5f";
++  const who = a.agency.name, ll = a.landlord.name, pr = a.property.name;
++  const s = a.settlement;
++  const settleTxt = s.settleOnDay ? `on or before the ${ord(s.settleOnDay)} day of each month` : `within ${s.settleWithinDays ?? 3} (${s.settleWithinDays ?? 3}) days after the Rent is received`;
++  const dedRows = a.deductions.length
++    ? a.deductions.map((d, i) => `<tr><td>${i + 1}</td><td>${esc(d.label)}</td><td>${kes(d.totalMinor)}</td></tr>`).join("")
++    : `<tr><td colspan="3">None at the date of this Agreement.</td></tr>`;
++  const direct = a.mode === "direct";
++  const modeClause = direct
++    ? [`<b>Direct Payment Mode.</b> Rent is paid by Tenants through the Samuhia payment platform and is split automatically at the moment of payment. The Landlord's net share (Rent less the Commission, less any Agreed Deductions then due, and less any transaction cost the Landlord has expressly agreed to bear) is settled by the payment provider straight into the Landlord's Settlement Account in the Schedule. The Agent receives only its Commission and Agreed Deductions, and does not hold the Landlord's share of Rent at any time.`,
++       `Settlement to the Landlord follows the payment provider's settlement cycle, which is ordinarily two (2) business days after the Tenant pays. Delays by the provider, the bank or the mobile-money operator are not a breach by the Agent.`]
++    : [`<b>Agency Collection Mode.</b> Rent is collected into the Agent's account. The Agent shall hold all collected Rent on trust for the Landlord, shall not mix it with its own funds beyond the time needed to account for it, and shall remit to the Landlord's Settlement Account, ${settleTxt}, the Rent received less the Commission and Agreed Deductions.`,
++       `Rent collected after the Collection Date is remitted at the next settlement date. Where Rent is received but the Agent fails to remit by the settlement date without a valid reason under this Agreement, the unremitted sum bears interest at one percent (1%) per month until paid.`];
++  const arts: [string, string[]][] = [
++    ["Definitions and Interpretation", [
++      `In this Agreement: <b>"Agent"</b> means ${esc(who)}; <b>"Landlord"</b> means ${esc(ll)}; <b>"Property"</b> means ${esc(pr)}${a.property.address ? `, situated at ${esc(a.property.address)}` : ""}, with all units, common areas and fixtures; <b>"Rent"</b> means all rent and charges payable by Tenants for the Property; <b>"Commission"</b> means the fee in Article 6; <b>"Agreed Deductions"</b> means the sums in Schedule B and any later sums the Landlord approves in writing (including by SMS reply or in the Platform); <b>"Platform"</b> means the Samuhia rent collection and property management software used by the Agent; <b>"Tenant"</b> means any person occupying a unit under a tenancy agreement.`,
++      `Headings are for convenience only. A reference to the law is to Kenyan law as amended from time to time.`]],
++    ["Appointment and Scope", [
++      `The Landlord appoints the Agent as sole and exclusive managing agent of the Property for the Term, and the Agent accepts. The Agent shall act with reasonable skill, care and diligence and in the Landlord's lawful best interests.`,
++      `The Agent's services are: marketing and letting vacant units; screening prospective Tenants; preparing and signing tenancy agreements on the Landlord's behalf within the authority in this Agreement; collecting Rent and other charges; issuing receipts and statements; arranging routine maintenance; keeping records; dealing with Tenant queries and complaints; serving notices; and, where needed, instructing advocates or licensed auctioneers for recovery with the Landlord's prior consent.`]],
++    ["Term and Renewal", [
++      `This Agreement starts on ${fmtD(a.startDate)} and continues for ${a.termMonths} (${a.termMonths}) months (the <b>"Term"</b>). It renews automatically for further periods of twelve (12) months unless either party gives the other not less than ${a.noticeDays} (${a.noticeDays}) days' written notice before the end of the then-current period.`]],
++    ["Rent Collection and Payment Structure", [...modeClause,
++      `Tenants are required to pay Rent on or before day ${s.collectByDay} of each month (the <b>"Collection Date"</b>). Rent shall be collected only through the Platform's approved channels. The Agent shall not accept cash, and shall not direct Tenants to pay into any personal account.`,
++      `The Landlord may, by written notice of at least thirty (30) days, ask to change between Direct Payment Mode and Agency Collection Mode. The change takes effect from the next full rent month after the Agent confirms in writing. Rent already collected remains governed by the mode in force when it was paid.`]],
++    ["Landlord Settlement Account", [
++      `The Landlord's Settlement Account is the ${esc(a.payout.channel)} account <b>${esc(a.payout.accountMasked)}</b>${a.payout.accountName ? ` in the name of ${esc(a.payout.accountName)}` : ""}. Payouts are made through the payment provider's transfer service; paybill and till-with-account-reference payouts are not used.`,
++      `The Landlord warrants that the account is the Landlord's own (or that of a person the Landlord has authorised in writing). To change the account, the Landlord shall give the Agent a signed written request and confirm it by a one-time code sent to the Landlord's registered phone. A change takes effect after verification and is not retroactive. The Agent is not liable for payment made to the account on record before a change is verified.`]],
++    ["Commission and Fees", [
++      `The Agent's Commission is <b>${a.commissionPct}%</b> of Rent actually collected, calculated on each payment when it is received. No commission is payable on uncollected Rent or on refundable deposits.`,
++      `The Agent bears its own office costs, staff costs and the cost of collecting Rent through the Platform (including payment provider and platform fees), out of the Commission. These costs shall not be deducted from the Landlord's share of Rent unless the Landlord agrees in writing.`,
++      `Any extra fee (for example a letting fee for a new Tenant or a fee for supervising major works) applies only if listed in Schedule B or approved by the Landlord in writing beforehand.`]],
++    ["Agreed Deductions and Carry-Over", [
++      `The Agent may deduct from Rent only: (a) the Commission; (b) the Agreed Deductions in Schedule B or approved later; and (c) amounts the law requires to be withheld. The Agent shall give the Landlord written (SMS or in-Platform) notice, with the amount and the reason, before any new Agreed Deduction is first applied, and shall attach the supporting invoice or receipt on request.`,
++      `Deductions are taken from the first Rent payment that can cover them. If a payment is too small, the Agent takes only what the payment can cover after the Commission and carries the balance forward to the next payment(s) until cleared. <i>Example: where Agreed Deductions of ${kes(500000)} are outstanding and a Rent payment of ${kes(600000)} is received, the full ${kes(500000)} is taken from it (after Commission); if the payment is ${kes(300000)}, ${kes(300000)} (after Commission) is taken and the balance carries over.</i> The Landlord is never paid less than zero, and the Agent shall not recover deductions from the Landlord's own funds except by agreement.`,
++      `Disputed deductions: the Landlord may dispute a deduction within fourteen (14) days of notice. The Agent shall pause recovery of the disputed part until the parties agree or a mediator decides.`]],
++    ["Notifications and Statements", [
++      `The Agent shall notify the Landlord by SMS to ${esc(a.landlord.phone)} and through the Landlord Watch facility of: each Rent payment received (amount, unit, Commission, deductions applied and net share); each upcoming or newly added deduction; each settlement made; arrears; notices of vacating; and significant property events.`,
++      `The Agent shall provide a monthly statement by the 7th day of each month showing Rent billed, collected, arrears, Commission, deductions, balance of any carried-over deductions and amounts settled, and shall give the Landlord read access to the same data through the Platform at all times.`]],
++    ["Tenancy Agreements, Deposits and Vacating", [
++      `The Agent shall use a written tenancy agreement for every unit in a form that complies with the law and, as a minimum, covers rent, deposit, use of premises, subletting, termination, default and vacating. The Agent may sign tenancy agreements for periods up to twelve (12) months; longer terms or a rent below the rate in Schedule A require the Landlord's written approval.`,
++      `Tenant deposits are held as client funds for the Tenant's benefit, are not the Agent's money, and shall not be used for Commission, Agent costs or the Landlord's own purposes. They may only be applied to unpaid rent, utilities and damage beyond fair wear and tear when a Tenant vacates.`,
++      `No sitting on deposits: within seven (7) days after a Tenant vacates and returns keys, the Agent shall inspect the unit and, within fourteen (14) days after vacating, shall refund the deposit with an itemised statement of any lawful deductions (with supporting evidence). Any sum not refunded or accounted for within that time bears interest at one percent (1%) per month in favour of the Tenant, and the party at fault (the Agent, or the Landlord if the Landlord withheld funds or consent) shall bear it.`,
++      `Where the Landlord holds the deposits directly, the Landlord shall refund them within the same period and indemnifies the Agent against any claim from a Tenant for failure to do so.`]],
++    ["Arrears, Default and Eviction", [
++      `The Agent shall follow up arrears promptly and enforce the tenancy agreement's late-payment terms. Where a Tenant remains in default after written notice, the Agent shall report to the Landlord and, with the Landlord's written consent, may start lawful recovery steps.`,
++      `Eviction, distress for rent, or closure of a unit shall be carried out only as the law allows, with a valid notice, and through a court order or a licensed auctioneer where the law requires. The Agent shall not use force, lock out Tenants, cut off utilities or remove belongings outside the law, and the Landlord shall not instruct it to.`]],
++    ["Repairs and Maintenance", [
++      `The Agent may approve and pay for urgent repairs needed to protect people or property, and routine repairs up to ${kes(500000)} per job and ${kes(2000000)} per month, without further consent. Larger works need the Landlord's prior written approval, except in an emergency, in which case the Agent shall tell the Landlord as soon as practicable.`,
++      `The Agent shall obtain a fair price (two quotes for works over ${kes(1000000)} where practicable), shall not take undisclosed rebates, and shall keep invoices. Repair costs are Agreed Deductions once notified under Article 7.`]],
++    ["Insurance, Taxes and Compliance", [
++      `The Landlord is responsible for land rent, rates, insurance of the building and any income tax on rental income, and shall give the Agent a valid KRA PIN${a.landlord.kraPin ? ` (${esc(a.landlord.kraPin)})` : ""}. Where the law requires the Agent to withhold or account for tax on rental income, the Agent shall do so and give the Landlord the certificate.`,
++      `Each party shall comply with the Data Protection Act, 2019, and shall use Tenant and Landlord personal data only to perform this Agreement, run the Platform, prevent fraud, and meet legal duties. The Landlord consents to the Agent and Samuhia processing rent payment records for these purposes, including building rent-payment histories.`]],
++    ["Records, Access and Audit", [
++      `The Agent shall keep accurate records for at least seven (7) years. The Landlord may inspect them on seven (7) days' notice, at the Landlord's cost for any copies, and may appoint an accountant to audit once per year. If an audit shows an undisclosed shortfall over five percent (5%) of any period's Rent, the Agent shall bear the audit cost and repay the shortfall with interest.`]],
++    ["Landlord's Duties", [
++      `The Landlord shall: keep the Property in a lettable and safe condition; carry out structural repairs promptly; give the Agent vacant possession of vacant units and keys; not deal with Tenants over Rent or tenancy matters except through the Agent while this Agreement runs; refer all Tenant enquiries to the Agent; and promptly pass on any notice or correspondence received about the Property.`,
++      `The Landlord warrants that they own, or are lawfully authorised to let, the Property, and that the information in the Schedule is correct.`]],
++    ["Limits on the Agent's Authority", [
++      `Without the Landlord's written consent the Agent shall not: sell, charge or mortgage the Property; let for more than twelve (12) months; accept surrender of a lease that causes a loss of more than one month's Rent; start court proceedings; change the use of the Property; or take on borrowing in the Landlord's name.`]],
++    ["Liability and Indemnity", [
++      `The Agent is liable for losses caused by its negligence, fraud, wilful default or breach of this Agreement. The Landlord shall indemnify the Agent against claims arising from the Agent's proper acts within its authority, except where caused by the Agent's own negligence, fraud or breach.`,
++      `Neither party is liable for delay caused by events outside its reasonable control, including payment network outages, but shall take reasonable steps to limit their effect.`]],
++    ["Termination", [
++      `Either party may end this Agreement during the Term by giving ${a.noticeDays} (${a.noticeDays}) days' written notice. Either party may end it immediately by written notice if the other commits a material breach and, where it can be remedied, fails to remedy it within fourteen (14) days of notice; or becomes insolvent or is the subject of insolvency proceedings.`,
++      `On termination the Agent shall within fourteen (14) days: account for and pay over all Rent and other money held for the Landlord; hand over keys, records, tenancy agreements, deposit records and Tenant contact information; and tell Tenants in writing of the new arrangement. The Landlord shall pay the Agent's Commission and Agreed Deductions that accrued up to the date of termination. Rent paid by Tenants after termination, to the Agent in error, shall be forwarded within seven (7) days.`,
++      `Articles on records, confidentiality, liability, deposits and payment of accrued sums survive termination.`]],
++    ["Dispute Resolution and Governing Law", [
++      `The parties shall first try to settle any dispute by good-faith discussion for fourteen (14) days. If unresolved, it shall be referred to mediation, and failing that, to arbitration in Nairobi by a single arbitrator agreed by the parties (or appointed by the Chairman of the Chartered Institute of Arbitrators, Kenya Branch) under the Arbitration Act, 1995. Either party may seek urgent relief from the High Court. This Agreement is governed by the laws of Kenya.`]],
++    ["General", [
++      `<b>Entire agreement:</b> this Agreement, with its Schedules, is the whole agreement on its subject and replaces earlier discussions. <b>Changes:</b> only in writing signed (or accepted electronically) by both parties. <b>Notices:</b> by SMS, email or in-Platform message to the contacts in the Schedule, deemed received 24 hours after sending, or by hand on delivery. <b>Waiver, severability and assignment:</b> a delay in enforcing a right is not a waiver; if a provision is unenforceable the rest continues; neither party may assign without the other's consent. <b>Electronic signature:</b> the parties agree this Agreement may be signed and accepted electronically (including by one-time code or by accepting it in the Platform) and that an electronic signature or acceptance has the same effect as a handwritten one, in accordance with the Kenya Information and Communications Act and the Evidence Act. <b>Counterparts:</b> it may be signed in counterparts.`,
++      ...(a.extraTerms ? [`<b>Special terms:</b> ${esc(a.extraTerms)}`] : [])]],
++  ];
++  const body = arts.map(([t, ps], i) => `<section><h3>${i + 1}. ${esc(t)}</h3>${ps.map((p, j) => `<p><span class="n">${i + 1}.${j + 1}</span>${p}</p>`).join("")}</section>`).join("");
++  const head = a.brand.logo && /^data:image\/(png|jpeg|webp);base64,/.test(a.brand.logo) ? `<img class="logo" src="${a.brand.logo}"/>` : "";
++  const sign = (role: string, name: string) => `<div class="sig"><b>${role}</b><div class="line"></div><div>Name: ${esc(name)}</div><div>ID/Reg No.: ${role === "THE LANDLORD" ? esc(a.landlord.idNo || "______________") : "______________"}</div><div>Date: ______________</div></div>`;
++  return `<!doctype html><html><head><meta charset="utf-8"><style>
++@page{size:A4}*{box-sizing:border-box}body{font:10.5pt/1.5 "Times New Roman",Georgia,serif;color:#111;margin:0}
++.hd{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid ${accent};padding-bottom:8px;margin-bottom:14px}.logo{max-height:56px;max-width:180px}
++.hd .nm{font:700 15pt Arial,sans-serif;color:${accent}}.hd .ct{font:8.5pt Arial,sans-serif;color:#444;text-align:right}
++h1{font:700 17pt Arial,sans-serif;text-align:center;color:${accent};margin:10px 0 2px;letter-spacing:.5px}.sub{text-align:center;color:#444;margin-bottom:12px;font-size:9.5pt}
++h3{font:700 11pt Arial,sans-serif;color:${accent};margin:14px 0 4px;break-after:avoid}p{margin:4px 0;text-align:justify}.n{display:inline-block;min-width:34px;font:700 9pt Arial,sans-serif;color:#555}
++table{width:100%;border-collapse:collapse;margin:6px 0;font:9.5pt Arial,sans-serif}td,th{border:1px solid #bbb;padding:5px 7px;text-align:left;vertical-align:top}th{background:#f0f3f7;width:32%}
++.sigs{display:flex;gap:30px;margin-top:22px;break-inside:avoid}.sig{flex:1;font:9.5pt Arial,sans-serif}.line{border-bottom:1px solid #000;height:46px;margin:4px 0}section{break-inside:auto}.pb{break-before:page}
++</style></head><body>
++<div class="hd"><div>${head}<div class="nm">${esc(a.brand.displayName)}</div></div><div class="ct">${esc(a.brand.address || a.agency.address || "")}<br>${esc(a.brand.phone || a.agency.phone || "")} ${esc(a.brand.email || a.agency.email || "")}</div></div>
++<h1>LANDLORD MANAGEMENT AGREEMENT</h1><div class="sub">Agreement ref ${esc(a.ref)} &middot; made on ${fmtD(a.date)}</div>
++<p><b>BETWEEN</b> <b>${esc(ll)}</b> (ID/Passport ${esc(a.landlord.idNo || "not provided")}; KRA PIN ${esc(a.landlord.kraPin || "not provided")}; Phone ${esc(a.landlord.phone)}${a.landlord.email ? `; Email ${esc(a.landlord.email)}` : ""}${a.landlord.address ? `; Address ${esc(a.landlord.address)}` : ""}) (the <b>"Landlord"</b>) <b>AND</b> <b>${esc(who)}</b>${a.agency.address ? ` of ${esc(a.agency.address)}` : ""} (the <b>"Agent"</b>).</p>
++<p>The Landlord owns or controls the Property and wishes the Agent to manage it. The parties agree as follows.</p>
++<h3>Schedule A &mdash; Particulars</h3><table>
++<tr><th>Property</th><td>${esc(pr)}${a.property.pid ? ` (Property ID ${esc(a.property.pid)})` : ""}</td></tr>
++<tr><th>Location</th><td>${esc(a.property.address || "As described to the Agent")}</td></tr>
++<tr><th>Units under management</th><td>${esc(a.property.units ?? "All units, present and future")}</td></tr>
++<tr><th>Term / notice</th><td>${fmtD(a.startDate)} &middot; ${a.termMonths} months &middot; ${a.noticeDays} days' notice</td></tr>
++<tr><th>Payment mode</th><td>${direct ? "Direct payment (split at payment, Landlord settled directly)" : "Agency collection (Agent collects, then remits)"}</td></tr>
++<tr><th>Rent collection date</th><td>Day ${s.collectByDay} of each month</td></tr>
++<tr><th>Settlement to Landlord</th><td>${direct ? "At payment, through the payment provider (about 2 business days)" : settleTxt}</td></tr>
++<tr><th>Commission</th><td>${a.commissionPct}% of Rent collected</td></tr>
++<tr><th>Settlement account</th><td>${esc(a.payout.channel)} ${esc(a.payout.accountMasked)}${a.payout.accountName ? ` (${esc(a.payout.accountName)})` : ""}</td></tr>
++<tr><th>Notifications</th><td>SMS to ${esc(a.landlord.phone)} and Landlord Watch</td></tr></table>
++<h3>Schedule B &mdash; Agreed Deductions at signing</h3><table><tr><th style="width:8%">#</th><th>Item</th><th style="width:22%">Amount</th></tr>${dedRows}</table>
++${body}
++<div class="pb"></div><h3>Execution</h3><p>Signed by the parties on the date written above.</p>
++<div class="sigs">${sign("THE LANDLORD", ll)}${sign("THE AGENT", who)}</div>
++<div class="sigs">${sign("WITNESS FOR LANDLORD", "")}${sign("WITNESS FOR AGENT", "")}</div>
++<p style="font:8pt Arial;color:#666;margin-top:16px">Document ref ${esc(a.ref)}. Generated by the Samuhia platform. The verified copy is kept in the Agent's account and the Landlord can request it at any time.</p>
++</body></html>`;
++}
+diff --git a/functions/src/landlordMgmt/deductions.ts b/functions/src/landlordMgmt/deductions.ts
+new file mode 100644
+index 0000000..e7c2025
+--- /dev/null
++++ b/functions/src/landlordMgmt/deductions.ts
+@@ -0,0 +1,38 @@
++// Landlord cut engine. Pure, integer minor units (KES x 100), no imports. Used by the rent charge (to size the split) and by the
++// payment-success hook (to commit what was really taken). Order: commission first, then pre-agreed deductions oldest-first, each
++// capped by what is left of the rent, so a deduction that does not fit is CARRIED OVER to the next payment (never lost, never negative).
++export interface Deduction { id: string; label: string; totalMinor: number; remainingMinor: number; createdAt: string; status: "open" | "cleared" | "cancelled" }
++export interface CutPlan {
++  rentMinor: number; commissionPct: number; commissionMinor: number;
++  applied: { id: string; label: string; amountMinor: number }[];
++  deductionsMinor: number; landlordMinor: number; carriedMinor: number;
++}
++export const commissionMinorOf = (rentMinor: number, pct: number): number =>
++  Math.min(rentMinor, Math.max(0, Math.round((rentMinor * Math.min(50, Math.max(0, pct))) / 100)));
++
++export function planCut(rentMinor: number, commissionPct: number, deductions: readonly Deduction[]): CutPlan {
++  const commissionMinor = commissionMinorOf(rentMinor, commissionPct);
++  let room = rentMinor - commissionMinor;
++  const applied: CutPlan["applied"] = [];
++  const open = [...deductions].filter((d) => d.status === "open" && d.remainingMinor > 0).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
++  for (const d of open) {
++    if (room <= 0) break;
++    const take = Math.min(room, d.remainingMinor);
++    applied.push({ id: d.id, label: d.label, amountMinor: take }); room -= take;
++  }
++  const deductionsMinor = applied.reduce((s, a) => s + a.amountMinor, 0);
++  const carriedMinor = open.reduce((s, d) => s + d.remainingMinor, 0) - deductionsMinor;
++  return { rentMinor, commissionPct, commissionMinor, applied, deductionsMinor, landlordMinor: rentMinor - commissionMinor - deductionsMinor, carriedMinor };
++}
++
++/** Commit a plan to the deduction list: subtract what was taken (clamped to what is still owed), clear finished ones. */
++export function commitCut(deductions: readonly Deduction[], applied: CutPlan["applied"]): { deductions: Deduction[]; takenMinor: number } {
++  let taken = 0;
++  const out = deductions.map((d) => {
++    const a = applied.find((x) => x.id === d.id); if (!a || d.status !== "open") return { ...d };
++    const t = Math.min(a.amountMinor, d.remainingMinor); taken += t;
++    const remainingMinor = d.remainingMinor - t;
++    return { ...d, remainingMinor, status: remainingMinor <= 0 ? ("cleared" as const) : d.status };
++  });
++  return { deductions: out, takenMinor: taken };
++}
+diff --git a/functions/src/landlordMgmt/index.ts b/functions/src/landlordMgmt/index.ts
+new file mode 100644
+index 0000000..c102f75
+--- /dev/null
++++ b/functions/src/landlordMgmt/index.ts
+@@ -0,0 +1,275 @@
++// Landlord management for agencies (legacy managed customers + direct pay).
++//   pmsLandlord (staff)  save | get | list | addDeduction | cancelDeduction | payout
++//   save   = landlord details + Paystack payout setup + the landlord management agreement (PDF via headless Chromium, SMS with link)
++//   hooks  = planLandlordSplit (called by desk/rentCharge.ts to size the split) and onLandlordRentPaid (called by handleAgentPayment)
++//   jobLandlordPayouts = daily 10:00, remits collected rent to landlords in Agency Collection mode on their settlement rule
++// Collections (server-only): pmsLandlords/{root}_{property}, pmsLandlordLedger/{reference}, pmsLandlordPayouts, lwNotices; links reuse leaseLinks.
++import * as admin from "firebase-admin";
++import axios from "axios";
++import { randomInt } from "crypto";
++import { HttpsError, onCall } from "firebase-functions/v2/https";
++import { onTaskDispatched } from "firebase-functions/v2/tasks";
++import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
++import { JOB_QUEUE } from "../scheduler/jobOptions";
++import { BUNDLE_SECRETS } from "../secretsBundle";
++import { actorRef, forbidden, requireRole, resolveActor, str } from "../pmsMultiUser/authz";
++import { auditEntry } from "../pmsMultiUser/audit";
++import { nowIso, refundTokens, reserveTokens, sendSms } from "../pmsMultiUser/notify";
++import { HO_OFFICE_ID } from "../pmsMultiUser/types";
++import { checkSafaricomPhone } from "../phone/safaricom";
++import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "../desk/paystack";
++import { agreementHtml, type Brand } from "./agreementHtml";
++import { commitCut, planCut, type CutPlan, type Deduction } from "./deductions";
++
++const RECS = "pmsLandlords", LEDGER = "pmsLandlordLedger", PAYOUTS = "pmsLandlordPayouts", LINKS = "leaseLinks", NOTICES = "lwNotices";
++const LINK_BASE = (process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l").replace(/\/+$/, "");
++const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
++const STAFF = ["owner", "office_admin", "manager", "agent"] as const;
++const MANAGE = ["owner", "office_admin", "manager"] as const;
++const MIN_AGENCY_MINOR = 100;   // KES 1 always stays with the agency side of a direct split (Paystack needs every share > 0)
++type Rec = Record<string, any>;
++const hdr = () => ({ Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, "Content-Type": "application/json" });
++export const recKey = (rootId: string, propertyId: string | number): string => `${rootId}_${propertyId}`;
++const smsCredits = (m: string): number => Math.max(1, Math.ceil(m.length / 144));
++const first = (n: string): string => (String(n || "").trim().split(/\s+/)[0] || "there").slice(0, 20);
++const kes = (minor: number): string => `KES ${(minor / 100).toLocaleString("en-KE", { maximumFractionDigits: 2 })}`;
++const maskAcct = (n: string): string => (n.length <= 4 ? n : `${n.slice(0, 4)}***${n.slice(-3)}`);
++const newCode = (): string => Array.from({ length: 7 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
++const num = (v: unknown, lo: number, hi: number, d: number): number => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
++const today = (): string => new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
++
++// ---- PDF: A4, SAMUHIA footer centred on every page (Chromium, same stack as the other PDFs) ------------------------------
++async function agreementPdf(html: string): Promise<Buffer> {
++  const [{ default: puppeteer }, { default: chromium }] = await Promise.all([import("puppeteer-core"), import("@sparticuz/chromium")]);
++  const browser = await puppeteer.launch({ args: [...chromium.args, "--font-render-hinting=none"], executablePath: await chromium.executablePath(), headless: true });
++  try {
++    const page = await browser.newPage(); await page.setContent(html, { waitUntil: "load", timeout: 30_000 });
++    const pdf = await page.pdf({
++      format: "A4", printBackground: true, displayHeaderFooter: true, headerTemplate: "<span></span>",
++      footerTemplate: `<div style="width:100%;text-align:center;font-family:Arial,sans-serif;font-size:8px;color:#64748b"><b style="letter-spacing:2px;color:#334155">SAMUHIA</b> &middot; Powered by Samuhia &middot; samuhia.co.ke &nbsp;|&nbsp; Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>`,
++      margin: { top: "16mm", bottom: "20mm", left: "16mm", right: "16mm" },
++    });
++    return Buffer.from(pdf);
++  } finally { await browser.close(); }
++}
++
++// ---- Paystack: payout subaccount (direct pay) + transfer recipient (remittance) -------------------------------------------
++function payoutSpec(p: Rec): { bank: string; type: "mobile_money" | "kepss"; acct: string; label: string } {
++  const ch = String(p.channel || "mpesa").toLowerCase();
++  if (ch === "mpesa") {
++    const c = checkSafaricomPhone(p.accountNumber); if (!c.ok) throw new HttpsError("invalid-argument", "Landlord M-Pesa account must be a valid Safaricom number.");
++    return { bank: "MPESA", type: "mobile_money", acct: c.local, label: "M-Pesa" };
++  }
++  if (ch === "bank") {
++    const acct = String(p.accountNumber || "").replace(/\s+/g, ""), bank = String(p.bankCode || "");
++    if (!/^\d{6,20}$/.test(acct) || !bank) throw new HttpsError("invalid-argument", "Bank account number and bank are required.");
++    return { bank, type: "kepss", acct, label: String(p.bankName || "Bank") };
++  }
++  throw new HttpsError("invalid-argument", "Settlement must be M-Pesa or Bank (paybill is not supported).");
++}
++async function setupPayout(rec: Rec, spec: ReturnType<typeof payoutSpec>, direct: boolean): Promise<{ subaccountCode?: string; recipientCode: string }> {
++  const name = String(rec.landlord.name).slice(0, 100), ph = String(rec.landlord.phone).replace(/^\+/, "");
++  try {
++    const r = await axios.post(`${PAYSTACK_API_BASE}/transferrecipient`, { type: spec.type, name, account_number: spec.acct, bank_code: spec.bank, currency: "KES" }, { headers: hdr(), timeout: 20_000 });
++    const recipientCode = String(r.data?.data?.recipient_code ?? ""); if (!r.data?.status || !recipientCode) throw new Error(r.data?.message || "no recipient");
++    let subaccountCode: string | undefined;
++    if (direct) {
++      const s = await axios.post(`${PAYSTACK_API_BASE}/subaccount`, { business_name: `${name} (${rec.propertyName})`.slice(0, 100), settlement_bank: spec.bank, account_number: spec.acct, percentage_charge: 0, primary_contact_name: name, primary_contact_phone: ph, metadata: { rootId: rec.rootId, propertyId: rec.propertyId, kind: "landlord" } }, { headers: hdr(), timeout: 20_000 });
++      subaccountCode = String(s.data?.data?.subaccount_code ?? ""); if (!s.data?.status || !subaccountCode.startsWith("ACCT_")) throw new Error(s.data?.message || "no subaccount");
++    }
++    return { recipientCode, subaccountCode };
++  } catch (e: any) { throw new HttpsError("failed-precondition", `Paystack could not set up the landlord account: ${String(e?.response?.data?.message || e?.message || e).slice(0, 120)}`); }
++}
++
++// ---- notifications (SMS billed to the agency's pool; Landlord Watch notice; agency numbers) -----------------------------
++async function sms(db: admin.firestore.Firestore, rec: Rec, phone: string, text: string): Promise<boolean> {
++  if (!phone) return false; const n = smsCredits(text);
++  if (!(await reserveTokens(db, rec.rootId, rec.officeId || HO_OFFICE_ID, n))) return false;
++  const ok = await sendSms(phone, text, { product: "landlord", ref: rec.key });
++  if (!ok) await refundTokens(db, rec.rootId, rec.officeId || HO_OFFICE_ID, n);
++  return ok;
++}
++async function notifyAll(db: admin.firestore.Firestore, rec: Rec, landlordText: string, agencyText: string, notice: { kind: string; title: string }): Promise<void> {
++  try {
++    await sms(db, rec, rec.landlord.phone, landlordText);
++    for (const p of new Set<string>(rec.notifyPhones || [])) await sms(db, rec, p, agencyText);
++    const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data();
++    if (prop?.ownerId) await db.collection(NOTICES).add({ ownerId: prop.ownerId, rootId: rec.rootId, propertyId: String(rec.propertyId), kind: notice.kind, title: notice.title, body: landlordText, createdAt: nowIso() });
++  } catch (e) { console.error("landlord notify", (e as Error).message); }
++}
++
++// ---- agreement ------------------------------------------------------------------------------------------------------------
++async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<{ link: string; code: string }> {
++  const root = (await db.doc(`users/${rec.rootId}`).get()).data() ?? {};
++  const internal = root.internal === true;
++  const agencyName = String(root.businessName || root.companyName || root.name || "The Agency");
++  const brand: Brand = internal ? { displayName: "SAMUHIA", address: root.address, phone: root.phone, email: "sales@samuhia.co.ke", accent: "#7A3E8E" }
++    : { ...(rec.brand || {}), displayName: String(rec.brand?.displayName || agencyName) };
++  const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data() ?? {};
++  const html = agreementHtml({
++    ref: rec.agreementRef, date: today(), brand, agency: { name: internal ? "Samuhia" : agencyName, phone: root.phone, email: root.email, address: rec.brand?.address || root.address },
++    landlord: rec.landlord, property: { id: rec.propertyId, pid: prop.ownerId, name: rec.propertyName, address: rec.propertyAddress || prop.address, units: prop.maxUnits },
++    mode: rec.mode, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
++    payout: { channel: rec.payout.label, accountMasked: maskAcct(rec.payout.accountNumber), accountName: rec.payout.accountName }, settlement: rec.settlement,
++    deductions: (rec.deductions || []).filter((d: Deduction) => d.status === "open").map((d: Deduction) => ({ label: d.label, totalMinor: d.totalMinor })), extraTerms: rec.extraTerms,
++  });
++  const bytes = await agreementPdf(html);
++  const path = `landlordAgreements/${rec.rootId}/${rec.propertyId}.pdf`;
++  await admin.storage().bucket().file(path).save(bytes, { contentType: "application/pdf", resumable: false });
++  let code: string = rec.shortCode ?? "";
++  if (!code) for (let i = 0; i < 5 && !code; i++) { const c = newCode(); try { await db.doc(`${LINKS}/${c}`).create({ code: c, kind: "landlordAgreement", rootId: rec.rootId, path, clicks: 0, createdAt: nowIso() }); code = c; } catch (e: any) { if (e?.code !== 6) throw e; } }
++  if (!code) throw new HttpsError("internal", "Could not allocate a link.");
++  return { link: `${LINK_BASE}/${code}`, code };
++}
++const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };
++
++// ---- split + payment hooks ------------------------------------------------------------------------------------------------
++export interface LandlordSplit { plan: CutPlan; direct: boolean; landlordSub?: string; landlordMinor: number; agencyMinor: number; mode: string }
++/** Called by initiateRentCharge. null = property not under a landlord agreement (normal flow). Never throws. */
++export async function planLandlordSplit(db: admin.firestore.Firestore, rootId: string, propertyId: unknown, rentMinor: number, netPayoutMinor: number): Promise<LandlordSplit | null> {
++  try {
++    if (propertyId === null || propertyId === undefined || propertyId === "") return null;
++    const r = (await db.doc(`${RECS}/${recKey(rootId, String(propertyId))}`).get()).data(); if (!r || r.status !== "active") return null;
++    const plan = planCut(rentMinor, Number(r.commissionPct) || 0, r.deductions || []);
++    if (r.mode === "direct" && typeof r.subaccountCode === "string" && r.subaccountCode.startsWith("ACCT_")) {
++      const landlordMinor = Math.max(0, Math.min(plan.landlordMinor, netPayoutMinor - MIN_AGENCY_MINOR));
++      return { plan, direct: true, landlordSub: r.subaccountCode, landlordMinor, agencyMinor: netPayoutMinor - landlordMinor, mode: "direct" };
++    }
++    return { plan, direct: false, landlordMinor: plan.landlordMinor, agencyMinor: netPayoutMinor, mode: "legacy" };
++  } catch (e) { console.error("planLandlordSplit failed - normal split used:", (e as Error).message); return null; }
++}
++
++/** Called once a rent payment is confirmed. Idempotent per reference. Commits deductions, writes the ledger, notifies. Never throws. */
++export async function onLandlordRentPaid(db: admin.firestore.Firestore, p: { reference: string; tx: Rec; arrearsKes?: number }): Promise<void> {
++  try {
++    const { reference, tx } = p; const lp = tx.landlordPlan as (LandlordSplit & { propertyId: string }) | undefined; if (!lp || !tx.agentId) return;
++    const key = recKey(String(tx.agentId), lp.propertyId);
++    const lref = db.doc(`${LEDGER}/${reference}`);
++    try { await lref.create({ reference, key, rootId: String(tx.agentId), propertyId: lp.propertyId, status: "pending", createdAt: nowIso() }); } catch (e: any) { if (e?.code === 6) return; throw e; }
++    const rref = db.doc(`${RECS}/${key}`);
++    const out = await db.runTransaction(async (t) => {
++      const r = (await t.get(rref)).data(); if (!r) return null;
++      const { deductions, takenMinor } = commitCut(r.deductions || [], lp.plan.applied);
++      t.update(rref, { deductions, updatedAt: nowIso() });
++      return { r, deductions, takenMinor };
++    });
++    if (!out) return;
++    const { r, deductions, takenMinor } = out; const c = lp.plan.commissionMinor; const net = lp.plan.rentMinor - c - takenMinor;
++    const left = deductions.filter((d) => d.status === "open").reduce((s, d) => s + d.remainingMinor, 0);
++    await lref.set({ reference, key, rootId: r.rootId, propertyId: lp.propertyId, mode: lp.mode, rentMinor: lp.plan.rentMinor, commissionMinor: c, deductionsMinor: takenMinor, landlordMinor: net, deductionsLeftMinor: left, status: lp.direct ? "settled_direct" : "owed", unit: String(tx.unitNumber || ""), createdAt: nowIso() }, { merge: true });
++    const unit = String(tx.unitNumber || (await db.doc(`users/${r.rootId}/invoices/${tx.invoiceId}`).get()).data()?.unitNumber || "");
++    const agency = String((await db.doc(`users/${r.rootId}`).get()).data()?.businessName || "Your agent");
++    const dtxt = takenMinor ? `, deductions ${kes(takenMinor)}` : "";
++    const when = lp.direct ? `${kes(net)} is settled to ${maskAcct(r.payout.accountNumber)} (about 2 business days)` : `${kes(net)} will be remitted to ${maskAcct(r.payout.accountNumber)} ${r.settlement.settleOnDay ? `by the ${r.settlement.settleOnDay}th` : `within ${r.settlement.settleWithinDays ?? 3} days`}`;
++    const lt = `${agency}: rent ${kes(lp.plan.rentMinor)} received${unit ? ` for ${unit}` : ""}, ${r.propertyName}. Commission ${kes(c)}${dtxt}. Your share: ${when}.${left ? ` Deductions still to recover: ${kes(left)}.` : ""}${p.arrearsKes ? ` Unit arrears: KES ${p.arrearsKes}.` : ""}`;
++    const at = `Rent ${kes(lp.plan.rentMinor)}${unit ? ` ${unit}` : ""} ${r.propertyName} (${r.landlord.name}). Comm ${kes(c)}${dtxt}. Landlord ${kes(net)} ${lp.direct ? "paid direct" : "owed"}.${left ? ` Ded bal ${kes(left)}.` : ""}`;
++    await notifyAll(db, r, lt, at, { kind: "rent_paid", title: "Rent received" });
++  } catch (e) { console.error("onLandlordRentPaid", p.reference, (e as Error).message); }
++}
++
++// ---- remittance (Agency Collection mode) -----------------------------------------------------------------------------------
++export async function payoutOwed(db: admin.firestore.Firestore, rec: Rec, why: string): Promise<{ paidMinor: number; count: number } | null> {
++  const snap = await db.collection(LEDGER).where("key", "==", rec.key).where("status", "==", "owed").limit(400).get();
++  const total = snap.docs.reduce((s, d) => s + (Number(d.data().landlordMinor) || 0), 0);
++  if (!snap.size || total < 100 || !rec.recipientCode) return null;
++  const ref = `LLP_${rec.propertyId}_${Date.now()}`.slice(0, 50);
++  const mark = (status: string) => { const b = db.batch(); snap.docs.forEach((d) => b.update(d.ref, { status, payoutRef: ref })); return b.commit(); };
++  await mark("paying");
++  try {
++    const r = await axios.post(`${PAYSTACK_API_BASE}/transfer`, { source: "balance", amount: total, recipient: rec.recipientCode, reference: ref, currency: "KES", reason: `Rent remittance ${rec.propertyName}`.slice(0, 90) }, { headers: hdr(), timeout: 30_000 });
++    if (!r.data?.status) throw new Error(r.data?.message || "transfer refused");
++    await mark("paid");
++    await db.collection(PAYOUTS).doc(ref).set({ ref, key: rec.key, rootId: rec.rootId, propertyId: rec.propertyId, amountMinor: total, count: snap.size, why, transferCode: r.data?.data?.transfer_code ?? null, status: r.data?.data?.status ?? "pending", createdAt: nowIso() });
++    await notifyAll(db, rec, `Rent remittance: ${kes(total)} sent to ${maskAcct(rec.payout.accountNumber)} for ${rec.propertyName}.`, `Remitted ${kes(total)} to ${rec.landlord.name} (${rec.propertyName}).`, { kind: "payout", title: "Rent remitted" });
++    return { paidMinor: total, count: snap.size };
++  } catch (e: any) {
++    await mark("owed"); throw new HttpsError("failed-precondition", `Transfer failed: ${String(e?.response?.data?.message || e?.message || e).slice(0, 120)}`);
++  }
++}
++
++// ---- staff API -------------------------------------------------------------------------------------------------------------
++export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSeconds: 180, maxInstances: 10, cors: true, secrets: BUNDLE_SECRETS },
++  async (req): Promise<Record<string, unknown>> => {
++    const db = plotDb(); const a = await resolveActor(db, req.auth); requireRole(a, ...STAFF);
++    const d = (req.data ?? {}) as Record<string, any>; const op = String(d.op ?? "");
++    const load = async (propertyId: unknown) => {
++      const key = recKey(a.rootId, str(String(propertyId ?? ""), "propertyId", 40)); const ref = db.doc(`${RECS}/${key}`); const r = (await ref.get()).data();
++      if (!r) throw new HttpsError("not-found", "No landlord record for this property."); if (a.role !== "owner" && r.officeId !== a.officeId) throw forbidden();
++      return { ref, r };
++    };
++
++    if (op === "list") {
++      const s = await db.collection(RECS).where("rootId", "==", a.rootId).limit(1000).get();
++      return { landlords: s.docs.map((x) => x.data()).filter((r) => a.role === "owner" || r.officeId === a.officeId).map(view) };
++    }
++    if (op === "get") { const { r } = await load(d.propertyId); return { landlord: view(r) }; }
++
++    requireRole(a, ...MANAGE);
++    if (op === "save") {
++      const root = (await db.doc(`users/${a.rootId}`).get()).data() ?? {};
++      if (root.accountType !== "agency") throw new HttpsError("failed-precondition", "Landlord agreements are for agency accounts.");
++      const x = (d.landlord ?? {}) as Rec; const propertyId = str(String(d.propertyId ?? ""), "propertyId", 40);
++      const prop = (await db.doc(`users/${a.rootId}/properties/${propertyId}`).get()).data() ?? {};
++      const officeId = String(d.officeId || prop.officeId || HO_OFFICE_ID); if (a.role !== "owner" && a.officeId !== officeId) throw forbidden();
++      const phone = checkSafaricomPhone(x.phone); if (!phone.ok) throw new HttpsError("invalid-argument", phone.message);
++      const key = recKey(a.rootId, propertyId); const ref = db.doc(`${RECS}/${key}`); const old = (await ref.get()).data();
++      const spec = payoutSpec(x.payout ?? {}); const mode = d.mode === "legacy" ? "legacy" : "direct";
++      const fp = `${spec.bank}|${spec.acct}|${mode}|${String(x.name)}`;
++      const keep = old && old.payoutFp === fp && old.recipientCode && (mode !== "direct" || old.subaccountCode);
++      const draft: Rec = { key, rootId: a.rootId, propertyId, officeId, propertyName: String(d.propertyName || prop.name || "Property").slice(0, 120), propertyAddress: String(d.propertyAddress || prop.address || "").slice(0, 300), landlord: { name: str(String(x.name ?? ""), "landlord name", 120), phone: phone.e164, email: String(x.email ?? "").slice(0, 120), idNo: String(x.idNo ?? "").slice(0, 30), kraPin: String(x.kraPin ?? "").slice(0, 20), address: String(x.address ?? "").slice(0, 200) } };
++      const pay = keep ? { recipientCode: old!.recipientCode, subaccountCode: old!.subaccountCode } : await setupPayout(draft, spec, mode === "direct");
++      const at = nowIso(); const deductions: Deduction[] = old?.deductions ?? [];
++      const rec: Rec = {
++        ...draft, status: "active", mode, commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
++        startDate: /^\d{4}-\d{2}-\d{2}$/.test(String(d.startDate)) ? String(d.startDate) : today(), termMonths: num(d.termMonths, 1, 120, 12), noticeDays: num(d.noticeDays, 7, 180, 60),
++        settlement: { collectByDay: num(d.settlement?.collectByDay, 1, 28, 5), ...(d.settlement?.settleOnDay ? { settleOnDay: num(d.settlement.settleOnDay, 1, 28, 10) } : { settleWithinDays: num(d.settlement?.settleWithinDays, 0, 30, 3) }) },
++        payout: { channel: String(x.payout?.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: x.payout?.bankName ?? null, accountName: String(x.payout?.accountName || x.name).slice(0, 100) },
++        payoutFp: fp, ...pay, extraTerms: String(d.extraTerms ?? "").slice(0, 1500), brand: d.brand && typeof d.brand === "object" ? { displayName: String(d.brand.displayName || "").slice(0, 80), address: String(d.brand.address || "").slice(0, 200), phone: String(d.brand.phone || "").slice(0, 30), email: String(d.brand.email || "").slice(0, 80), accent: String(d.brand.accent || "").slice(0, 7), logo: String(d.brand.logo || "").length < 300_000 ? String(d.brand.logo || "") : "" } : old?.brand ?? null,
++        notifyPhones: [...new Set<string>([...(Array.isArray(d.notifyPhones) ? d.notifyPhones : []).map((p: string) => { const c = checkSafaricomPhone(p); return c.ok ? c.e164 : ""; }), ...(root.phone && checkSafaricomPhone(root.phone).ok ? [(checkSafaricomPhone(root.phone) as any).e164] : [])].filter(Boolean))],
++        deductions: [...deductions, ...(Array.isArray(d.deductions) ? d.deductions : []).slice(0, 20).map((z: Rec, i: number): Deduction => { const m = Math.round(num(z.amount, 1, 1e8, 0) * 100); return { id: `d${Date.now().toString(36)}${i}`, label: str(String(z.label ?? "Deduction"), "label", 100), totalMinor: m, remainingMinor: m, createdAt: at, status: "open" }; }).filter((z: Deduction) => z.totalMinor > 0)],
++        version: (old?.version ?? 0) + 1, agreementRef: old?.agreementRef ?? `LMA-${propertyId}-${at.slice(2, 10).replace(/-/g, "")}`, shortCode: old?.shortCode ?? null, createdBy: old?.createdBy ?? actorRef(a), createdAt: old?.createdAt ?? at, updatedAt: at,
++      };
++      const { link, code } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
++      await ref.set(rec);
++      const au = auditEntry(db, a.rootId, { actor: actorRef(a), officeId, action: "landlord.save", entity: { kind: "landlord", id: key } as any, summary: `Landlord agreement v${rec.version} for ${rec.propertyName}` } as any); await db.batch().set(au.ref, au.data).commit();
++      const agency = String(root.businessName || root.name || "Your agent");
++      await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1). Rent and deduction alerts will come to this number.`);
++      for (const p of rec.notifyPhones) await sms(db, rec, p, `Landlord agreement for ${rec.propertyName} (${rec.landlord.name}) generated: ${link}`);
++      return { landlord: view(rec), link, smsSent: true };
++    }
++    if (op === "addDeduction" || op === "cancelDeduction") {
++      const { ref, r } = await load(d.propertyId); const at = nowIso();
++      if (op === "addDeduction") {
++        const m = Math.round(num(d.amount, 1, 1e8, 0) * 100); if (m <= 0) throw new HttpsError("invalid-argument", "Amount required.");
++        const label = str(String(d.label ?? ""), "label", 100); const item: Deduction = { id: `d${Date.now().toString(36)}`, label, totalMinor: m, remainingMinor: m, createdAt: at, status: "open" };
++        await ref.update({ deductions: [...(r.deductions || []), item], updatedAt: at });
++        await notifyAll(db, r, `${r.propertyName}: a deduction of ${kes(m)} for "${label}" will be taken from your upcoming rent payments (in instalments if a payment is too small).`, `Deduction added: ${kes(m)} "${label}" for ${r.propertyName}.`, { kind: "deduction_added", title: "Upcoming deduction" });
++        return { id: item.id };
++      }
++      await ref.update({ deductions: (r.deductions || []).map((z: Deduction) => (z.id === d.id && z.status === "open" ? { ...z, status: "cancelled" } : z)), updatedAt: at }); return { ok: true };
++    }
++    if (op === "payout") { const { r } = await load(d.propertyId); if (r.mode !== "legacy") throw new HttpsError("failed-precondition", "Direct-pay properties settle automatically."); return { result: await payoutOwed(db, r, "manual") ?? { paidMinor: 0, count: 0 } }; }
++    if (op === "owed") { const { r } = await load(d.propertyId); const s = await db.collection(LEDGER).where("key", "==", r.key).where("status", "==", "owed").limit(400).get(); return { owedMinor: s.docs.reduce((t, x) => t + (Number(x.data().landlordMinor) || 0), 0), count: s.size }; }
++    throw new HttpsError("invalid-argument", "Unknown op.");
++  });
++
++// ---- daily remittance job ---------------------------------------------------------------------------------------------------
++export async function runLandlordPayouts(db: admin.firestore.Firestore, deadlineMs = Infinity): Promise<{ checked: number; paid: number }> {
++  const day = Number(today().slice(8)); let checked = 0, paid = 0;
++  const snap = await db.collection(RECS).where("status", "==", "active").where("mode", "==", "legacy").limit(1000).get();
++  for (const s of snap.docs) {
++    if (Date.now() > deadlineMs) break; const r = s.data(); checked++;
++    try {
++      let due = r.settlement?.settleOnDay ? r.settlement.settleOnDay === day : false;
++      if (!r.settlement?.settleOnDay) {
++        const oldest = await db.collection(LEDGER).where("key", "==", r.key).where("status", "==", "owed").limit(1).get(); const at = oldest.docs[0]?.data().createdAt;
++        due = !!at && Date.now() - Date.parse(at) >= (Number(r.settlement?.settleWithinDays) || 0) * 864e5;
++      }
++      if (due && (await payoutOwed(db, r, "scheduled"))) paid++;
++    } catch (e) { console.error("landlord payout", r.key, (e as Error).message); }
++  }
++  return { checked, paid };
++}
++export const jobLandlordPayouts = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 540, memory: "512MiB", secrets: BUNDLE_SECRETS },
++  async () => { console.log("jobLandlordPayouts", await runLandlordPayouts(plotDb(), Date.now() + 480_000)); });
++void normalizeKePhone;
+diff --git a/functions/src/landlordWatch/service.ts b/functions/src/landlordWatch/service.ts
+index 05f9665..f210860 100644
+--- a/functions/src/landlordWatch/service.ts
++++ b/functions/src/landlordWatch/service.ts
+@@ -183,6 +183,11 @@ export async function getSnapshot(ctx: Ctx, p: { ownerId: unknown; month?: unkno
+       canUnlock: !!ref.ownerPhone && level !== "open" && !(ctx.actor.channel === "cyber" && u.unlocked),
+     },
+   };
++  try {
++    const ns = await ctx.deps.db.collection("lwNotices").where("ownerId", "==", ownerId).limit(30).get();
++    const items = ns.docs.map((x) => x.data()).sort((x, y) => String(y.createdAt).localeCompare(String(x.createdAt))).slice(0, 10).map((x) => ({ kind: String(x.kind), title: String(x.title), body: String(x.body), createdAt: String(x.createdAt) }));
++    if (items.length) snapshot.notices = items;
++  } catch { /* notices are optional */ }
+   const etag = etagOf(snapshot, ctx.lang);
+   if (typeof p.ifNoneMatch === "string" && p.ifNoneMatch === etag) return { notModified: true as const, etag };
+   return { snapshot, etag };
+diff --git a/functions/src/landlordWatch/types.ts b/functions/src/landlordWatch/types.ts
+index f1c6f5a..9cb3178 100644
+--- a/functions/src/landlordWatch/types.ts
++++ b/functions/src/landlordWatch/types.ts
+@@ -48,6 +48,8 @@ export interface Snapshot {
+   };
+   tenants: TenantRow[];
+   trend: { month: string; billed: N; collected: N; pending: N; netPayable: N }[];
++  /** Agency-managed properties: latest rent / deduction / payout notices (agency landlord management). */
++  notices?: { kind: string; title: string; body: string; createdAt: string }[];
+ }
+ 
+ export interface Quota { period: string; freeLimit: 1; freeUsed: number; nextPriceKes: 0 | 99 }
+diff --git a/functions/src/scheduler/registry.ts b/functions/src/scheduler/registry.ts
+index 972fe10..e76e230 100644
+--- a/functions/src/scheduler/registry.ts
++++ b/functions/src/scheduler/registry.ts
+@@ -77,6 +77,8 @@ export const JOBS: JobDef[] = [
+     what: "nightly 02:30 (or runNow): per-office and per-agent rollups for this and last month" },
+   { id: "jobLeaseReminders", owner: "PAY", at: cron("0 8 * * *"), catchUpMinutes: 720, timeoutSeconds: 540,
+     what: "daily 08:00: expire ended leases; SMS tenant + agent/landlord at 60/30/7 days (idempotent per threshold)" },
++  { id: "jobLandlordPayouts", owner: "PAY", at: cron("0 10 * * *"), catchUpMinutes: 720, timeoutSeconds: 540,
++    what: "daily 10:00: remit collected rent to landlords in Agency Collection mode on their settlement rule (idempotent per ledger entry)" },
+   { id: "jobPmsStaleInvites", owner: "PAY", at: cron("0 7 * * 1"), catchUpMinutes: 720, timeoutSeconds: 300,
+     what: "Monday 07:00: flag invites never activated after 14 days" },
+ 

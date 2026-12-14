@@ -183,6 +183,11 @@ export async function getSnapshot(ctx: Ctx, p: { ownerId: unknown; month?: unkno
       canUnlock: !!ref.ownerPhone && level !== "open" && !(ctx.actor.channel === "cyber" && u.unlocked),
     },
   };
+  try {
+    const ns = await ctx.deps.db.collection("lwNotices").where("ownerId", "==", ownerId).limit(30).get();
+    const items = ns.docs.map((x) => x.data()).sort((x, y) => String(y.createdAt).localeCompare(String(x.createdAt))).slice(0, 10).map((x) => ({ kind: String(x.kind), title: String(x.title), body: String(x.body), createdAt: String(x.createdAt) }));
+    if (items.length) snapshot.notices = items;
+  } catch { /* notices are optional */ }
   const etag = etagOf(snapshot, ctx.lang);
   if (typeof p.ifNoneMatch === "string" && p.ifNoneMatch === etag) return { notModified: true as const, etag };
   return { snapshot, etag };
