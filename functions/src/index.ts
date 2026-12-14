@@ -73,7 +73,8 @@ export { crQuote, crOrder, crCheckout, crStatus, crList, crServerApi, jobCrSched
 // PMS agent accounts: the account holder's own plan + SMS payments (read-only callable).
 export { pmsAccountingBilling } from "./pmsAccounting";
 import { settleReportPayment, failReportPayment } from "./compliance/payments";
-import { onLandlordRentPaid } from "./landlordMgmt";
+import { sendEmail } from "./email/brevo";
+import { onLandlordRentPaid, onLandlordTransferEvent } from "./landlordMgmt";
 import { planDeskSmsCharge, recordSmsPurchaseEvent, releaseSmsReservationFor, releaseFirstPurchaseReservation } from "./desk/sms";
 import { landlordRentSms, tenantRentSms, settlementDate } from "./desk/rentSettlement";
 import { checkSafaricomPhone, toMsisdn } from "./phone/safaricom";
@@ -2162,6 +2163,7 @@ export const paystackCallback = onRequest({
     if (typeof event.event === "string" && event.event.startsWith("transfer.")) {
       await handleLmmTransfer(event.event, (event as any).data);
       await handleLmmxTransfer(event.event, (event as any).data);
+      await onLandlordTransferEvent(db, event.event, (event as any).data);
     }
 
     res.status(200).json({
@@ -2747,6 +2749,7 @@ async function sendRentPaymentNotices(p: { reference: string; tx: Record<string,
       const claim = await claimRentNotice(reference, "landlord");
       if (claim) {
         const r = await sendHostPinnacleSms({ mobile: landlordMobile.msisdn, message: sanitizeSmsText(landlordRentSms(facts)) });
+        if (agent.email) void sendEmail(db, { to: String(agent.email), subject: `Rent received - KES ${(facts.rentMinor / 100).toLocaleString("en-KE")}`, text: landlordRentSms(facts), kind: "notice", tag: "rent-landlord" });
         if (r.success) await claim.update({ status: "sent" }); else { console.error(`Rent notice (landlord) failed for ${reference} -> ${landlordMobile.msisdn}: ${r.error}`); await claim.delete(); }
       }
     } else {
@@ -2757,6 +2760,7 @@ async function sendRentPaymentNotices(p: { reference: string; tx: Record<string,
     const tenantPhone = tenant.phone || tx.phone;
     if (tenantPhone) {
       const message = sanitizeSmsText(tenantRentSms(facts));
+      if (tenant.email) void sendEmail(db, { to: String(tenant.email), subject: "Rent payment received", text: message, kind: "notice", tag: "rent-tenant" });
       const needed = Math.ceil(message.length / 144);
       const claim = await claimRentNotice(reference, "tenant");
       if (claim) {

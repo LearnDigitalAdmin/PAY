@@ -2,6 +2,7 @@
 import * as admin from "firebase-admin";
 import { sendHpSms } from "../hpSms";
 import { checkSafaricomPhone } from "../phone/safaricom";
+import { sendEmail } from "../email/brevo";
 import { HO_OFFICE_ID, type NotificationDoc } from "./types";
 
 export const nowIso = (): string => new Date().toISOString();
@@ -14,7 +15,18 @@ export function notificationSet(db: admin.firestore.Firestore, rootId: string, i
 
 export async function notifyOnce(db: admin.firestore.Firestore, rootId: string, id: string, n: Omit<NotificationDoc, "id" | "createdAt">): Promise<void> {
   const { ref, data } = notificationSet(db, rootId, id, n);
-  try { await ref.create(data); } catch (e: any) { if (e?.code !== 6) throw e; }   // 6 = ALREADY_EXISTS
+  try { await ref.create(data); } catch (e: any) { if (e?.code === 6) return; throw e; }   // 6 = ALREADY_EXISTS: nothing new, no second email
+  const to = await emailOf(db, n.toUid); if (to) await sendEmail(db, { to, subject: n.title, text: n.body, kind: "notice", tag: `pms-${n.kind}` });
+}
+
+/** Email of a person: member doc first, then users doc (owner). "" when unknown. */
+export async function emailOf(db: admin.firestore.Firestore, uid: string): Promise<string> {
+  try {
+    for (const c of ["pms_officers", "pms_agents", "pms_staff"]) { const e = (await db.doc(`${c}/${uid}`).get()).data()?.email; if (typeof e === "string" && e) return e; }
+    const u = await db.doc(`users/${uid}`).get(); if (u.exists && u.data()?.email) return String(u.data()!.email);
+    const byAuth = await db.collection("users").where("firebaseAuthUid", "==", uid).limit(1).get();
+    return byAuth.empty ? "" : String(byAuth.docs[0].data().email ?? "");
+  } catch { return ""; }
 }
 
 /** The people who must hear about something in an office: its admin (not HO) and the owner. */

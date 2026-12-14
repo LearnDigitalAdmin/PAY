@@ -13,6 +13,7 @@ import { LwError } from "./errors";
 import { currentMonth, isMonth, maskName, maskPhone } from "./format";
 import { lwHmac, randomHex } from "./keys";
 import { etagOf, maskSnapshot } from "./mask";
+import { maskEmail } from "../email/brevo";
 import { otpText, type OtpDeps, sendOtp, verifyOtp } from "./otp";
 import { renderTranscriptHtml } from "./transcriptHtml";
 import type { Connection, Lang, Quota, Snapshot, TranscriptRequest, TranscriptState } from "./types";
@@ -86,7 +87,7 @@ export async function lookupProperty(ctx: Ctx, p: { ownerId: unknown }) {
       ownerId,
       name: masked ? maskName(ref.property.name) : ref.property.name,
       address: ref.property.address ? (masked ? "••••••••" : ref.property.address) : null,
-      ownerPhoneMasked: ref.ownerPhone ? maskPhone(ref.ownerPhone) : "",
+      ownerPhoneMasked: ref.ownerEmail ? maskEmail(ref.ownerEmail) : ref.ownerPhone ? maskPhone(ref.ownerPhone) : "",
       managedByAgency: ref.property.managedByAgency,
     },
   };
@@ -124,8 +125,8 @@ export async function unlockSendOtp(ctx: Ctx, p: { ownerId: unknown }) {
   await assertAccess(ctx, ownerId);
   if (!ref.ownerPhone) throw new LwError("LW_NO_PHONE_ON_FILE", "This property has no owner phone number yet.");
   const pk = phoneKey(ref.ownerPhone);
-  const r = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `unlock:${pk}`, ownerPhone: ref.ownerPhone, phoneKey: pk, text: (c) => otpText(ctx.lang, "unlock", c) }, ctx.deps.otp);
-  return { sentTo: maskPhone(ref.ownerPhone), ...r };
+  const r = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `unlock:${pk}`, ownerPhone: ref.ownerPhone, ownerEmail: ref.ownerEmail, phoneKey: pk, text: (c) => otpText(ctx.lang, "unlock", c) }, ctx.deps.otp);
+  return { sentTo: ref.ownerEmail ? maskEmail(ref.ownerEmail) : maskPhone(ref.ownerPhone), ...r };
 }
 
 export async function unlockVerifyOtp(ctx: Ctx, p: { ownerId: unknown; code: unknown }) {
@@ -250,9 +251,9 @@ export async function transcriptStart(ctx: Ctx, p: { ownerId: unknown; month: un
     month, lang: ctx.lang, state: "otp_pending", priceKes: quota.nextPriceKes, createdAt: now.getTime(), otpSentAt: now.getTime(),
   };
   const pk = phoneKey(ref.ownerPhone);
-  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${requestId}`, ownerPhone: ref.ownerPhone, phoneKey: pk, text: (c) => otpText(ctx.lang, "download", c) }, ctx.deps.otp);
+  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${requestId}`, ownerPhone: ref.ownerPhone, ownerEmail: ref.ownerEmail, phoneKey: pk, text: (c) => otpText(ctx.lang, "download", c) }, ctx.deps.otp);
   await reqRef(ctx.deps.db, requestId).set(doc);
-  return present(ctx, doc, { sentTo: maskPhone(ref.ownerPhone), ...sent });
+  return present(ctx, doc, { sentTo: ref.ownerEmail ? maskEmail(ref.ownerEmail) : maskPhone(ref.ownerPhone), ...sent });
 }
 
 export async function transcriptResendOtp(ctx: Ctx, p: { requestId: unknown }) {
@@ -261,8 +262,8 @@ export async function transcriptResendOtp(ctx: Ctx, p: { requestId: unknown }) {
   if (ctx.deps.now().getTime() - d.createdAt > TRANSCRIPT_REQUEST_TTL_MS) { await reqRef(ctx.deps.db, d.requestId).update({ state: "expired" }); throw new LwError("LW_OTP_EXPIRED", "This request has expired. Please start again."); }
   const ref = await owner(ctx, d.ownerId);
   if (!ref.ownerPhone) throw new LwError("LW_NO_PHONE_ON_FILE", "This property has no owner phone number yet.");
-  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${d.requestId}`, ownerPhone: ref.ownerPhone, phoneKey: phoneKey(ref.ownerPhone), text: (c) => otpText(d.lang, "download", c) }, ctx.deps.otp);
-  return { sentTo: maskPhone(ref.ownerPhone), ...sent };
+  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${d.requestId}`, ownerPhone: ref.ownerPhone, ownerEmail: ref.ownerEmail, phoneKey: phoneKey(ref.ownerPhone), text: (c) => otpText(d.lang, "download", c) }, ctx.deps.otp);
+  return { sentTo: ref.ownerEmail ? maskEmail(ref.ownerEmail) : maskPhone(ref.ownerPhone), ...sent };
 }
 
 /** Takes the month's free allowance if one is left (transaction, so two requests cannot both take it). */
@@ -312,7 +313,7 @@ async function generate(ctx: Ctx, d: ReqDoc): Promise<string> {
   const base = d.channel === "cyber" ? maskSnapshot(open, "tenant") : open;
   // Tenant phone numbers are never printed.
   const snap: Snapshot = { ...base, tenants: base.tenants.map((t) => ({ ...t, phone: maskPhone(t.phone) })) };
-  const html = renderTranscriptHtml(snap, { lang: d.lang, requestId: d.requestId, generatedAt: ctx.deps.now() });
+  const html = renderTranscriptHtml(snap, { landlordName: ref.landlordName, lang: d.lang, requestId: d.requestId, generatedAt: ctx.deps.now() });
   const pdf = await ctx.deps.pdf(html, "Landlord Watch", d.lang === "sw" ? "Ukurasa" : "Page");
   const path = `landlord-watch/transcripts/${d.ownerId}/${d.month}/${d.requestId}.pdf`;
   await ctx.deps.storage.save(path, pdf);

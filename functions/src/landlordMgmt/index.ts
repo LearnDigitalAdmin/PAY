@@ -6,7 +6,7 @@
 // Collections (server-only): pmsLandlords/{root}_{property}, pmsLandlordLedger/{reference}, pmsLandlordPayouts, lwNotices; links reuse leaseLinks.
 import * as admin from "firebase-admin";
 import axios from "axios";
-import { randomInt } from "crypto";
+import { randomInt, randomUUID } from "crypto";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
@@ -17,6 +17,7 @@ import { auditEntry } from "../pmsMultiUser/audit";
 import { nowIso, refundTokens, reserveTokens, sendSms } from "../pmsMultiUser/notify";
 import { HO_OFFICE_ID } from "../pmsMultiUser/types";
 import { checkSafaricomPhone } from "../phone/safaricom";
+import { emailHtml, isEmail, sendEmail } from "../email/brevo";
 import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "../desk/paystack";
 import { agreementHtml, type Brand } from "./agreementHtml";
 import { BRAND_LOGOS } from "../credit/brandAssets";
@@ -28,6 +29,7 @@ const LINK_BASE = (process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l")
 const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
 const STAFF = ["owner", "office_admin", "manager", "agent"] as const;
 const MANAGE = ["owner", "office_admin", "manager"] as const;
+const RESERVATION_TTL_MS = 30 * 60_000;
 const MIN_AGENCY_MINOR = 100;   // KES 1 always stays with the agency side of a direct split (Paystack needs every share > 0)
 type Rec = Record<string, any>;
 const hdr = () => ({ Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, "Content-Type": "application/json" });
@@ -94,17 +96,31 @@ async function sms(db: admin.firestore.Firestore, rec: Rec, phone: string, text:
   if (!ok) await refundTokens(db, rec.rootId, rec.officeId || HO_OFFICE_ID, n);
   return ok;
 }
+const mail = (db: admin.firestore.Firestore, to: string, subject: string, text: string, attachments?: { name: string; content: Buffer }[]): Promise<boolean> =>
+  sendEmail(db, { to, subject, text, html: emailHtml(subject, text.split("\n")), kind: "notice", tag: "landlord", attachments });
+/** Landlord + agency numbers get SMS, landlord + agency emails get the same notice, and Landlord Watch gets a notice record. */
 async function notifyAll(db: admin.firestore.Firestore, rec: Rec, landlordText: string, agencyText: string, notice: { kind: string; title: string }): Promise<void> {
   try {
     await sms(db, rec, rec.landlord.phone, landlordText);
+    if (rec.landlord.email) await mail(db, rec.landlord.email, `${notice.title} - ${rec.propertyName}`, landlordText);
     for (const p of new Set<string>(rec.notifyPhones || [])) await sms(db, rec, p, agencyText);
+    for (const e of new Set<string>(rec.notifyEmails || [])) await mail(db, e, `${notice.title} - ${rec.propertyName}`, agencyText);
     const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data();
     if (prop?.ownerId) await db.collection(NOTICES).add({ ownerId: prop.ownerId, rootId: rec.rootId, propertyId: String(rec.propertyId), kind: notice.kind, title: notice.title, body: landlordText, createdAt: nowIso() });
   } catch (e) { console.error("landlord notify", (e as Error).message); }
 }
+/** Agreement goes both ways: SMS with link (Kenyan numbers) + email with the PDF attached, to the landlord and to the agency. */
+async function sendAgreement(db: admin.firestore.Firestore, rec: Rec, link: string, bytes: Buffer, agency: string): Promise<void> {
+  const fname = `Landlord-Management-Agreement-${String(rec.propertyName).replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}-${rec.agreementRef}.pdf`;
+  const att = [{ name: fname, content: bytes }];
+  await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1). Rent and deduction alerts will come to this number and your email.`);
+  if (rec.landlord.email) await mail(db, rec.landlord.email, `Your management agreement - ${rec.propertyName}`, `Hi ${first(rec.landlord.name)},\n${agency} has prepared the management agreement for ${rec.propertyName}. It is attached, and you can also open it here:\n${link}\nYou will receive rent, deduction and payout alerts by email${rec.landlord.phone && rec.landlord.phone.startsWith("+254") ? " and SMS" : ""}.`, att);
+  for (const p of rec.notifyPhones || []) await sms(db, rec, p, `Landlord agreement for ${rec.propertyName} (${rec.landlord.name}) generated: ${link}`);
+  for (const e of rec.notifyEmails || []) await mail(db, e, `Landlord agreement - ${rec.propertyName}`, `Agreement for ${rec.propertyName} (${rec.landlord.name}) v${rec.version}:\n${link}`, att);
+}
 
 // ---- agreement ------------------------------------------------------------------------------------------------------------
-async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<{ link: string; code: string }> {
+async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<{ link: string; code: string; bytes: Buffer }> {
   const root = (await db.doc(`users/${rec.rootId}`).get()).data() ?? {};
   const internal = root.internal === true;
   const agencyName = String(root.businessName || root.companyName || root.name || "The Agency");
@@ -128,23 +144,34 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
   // Download name: agency + landlord agreement + property + ref (never "lease-xxxx").
   const filename = docFileName(internal ? "Samuhia" : agencyName, "Landlord-Management-Agreement", rec.propertyName, rec.agreementRef);
   await db.doc(`${LINKS}/${code}`).update({ filename, kind: "landlordAgreement" }).catch(() => undefined);
-  return { link: `${LINK_BASE}/${code}`, code };
+  return { link: `${LINK_BASE}/${code}`, code, bytes };
 }
 const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };
 
 // ---- split + payment hooks ------------------------------------------------------------------------------------------------
-export interface LandlordSplit { plan: CutPlan; direct: boolean; landlordSub?: string; landlordMinor: number; agencyMinor: number; mode: string }
+export interface LandlordSplit { reservationId: string; plan: CutPlan; direct: boolean; landlordSub?: string; landlordMinor: number; agencyMinor: number; mode: string }
 /** Called by initiateRentCharge. null = property not under a landlord agreement (normal flow). Never throws. */
 export async function planLandlordSplit(db: admin.firestore.Firestore, rootId: string, propertyId: unknown, rentMinor: number, netPayoutMinor: number): Promise<LandlordSplit | null> {
   try {
     if (propertyId === null || propertyId === undefined || propertyId === "") return null;
-    const r = (await db.doc(`${RECS}/${recKey(rootId, String(propertyId))}`).get()).data(); if (!r || r.status !== "active") return null;
-    const plan = planCut(rentMinor, Number(r.commissionPct) || 0, r.deductions || []);
+    // Reserve what this charge will take (30 min), so two charges in flight can never plan the same deduction twice.
+    const ref = db.doc(`${RECS}/${recKey(rootId, String(propertyId))}`), rid = randomUUID().slice(0, 12), now = Date.now();
+    const out = await db.runTransaction(async (t) => {
+      const r = (await t.get(ref)).data(); if (!r || r.status !== "active") return null;
+      const live: Rec = Object.fromEntries(Object.entries((r.reservations ?? {}) as Rec).filter(([, v]) => now - Number(v.at) < RESERVATION_TTL_MS));
+      const held: Record<string, number> = {};
+      for (const v of Object.values(live)) for (const x of v.applied as { id: string; amountMinor: number }[]) held[x.id] = (held[x.id] ?? 0) + x.amountMinor;
+      const eff: Deduction[] = (r.deductions ?? []).map((x: Deduction) => ({ ...x, remainingMinor: Math.max(0, x.remainingMinor - (held[x.id] ?? 0)) }));
+      const plan = planCut(rentMinor, Number(r.commissionPct) || 0, eff);
+      t.update(ref, { reservations: { ...live, [rid]: { at: now, applied: plan.applied.map((x) => ({ id: x.id, amountMinor: x.amountMinor })) } } });
+      return { r, plan };
+    });
+    if (!out) return null; const { r, plan } = out;
     if (r.mode === "direct" && typeof r.subaccountCode === "string" && r.subaccountCode.startsWith("ACCT_")) {
       const landlordMinor = Math.max(0, Math.min(plan.landlordMinor, netPayoutMinor - MIN_AGENCY_MINOR));
-      return { plan, direct: true, landlordSub: r.subaccountCode, landlordMinor, agencyMinor: netPayoutMinor - landlordMinor, mode: "direct" };
+      return { reservationId: rid, plan, direct: true, landlordSub: r.subaccountCode, landlordMinor, agencyMinor: netPayoutMinor - landlordMinor, mode: "direct" };
     }
-    return { plan, direct: false, landlordMinor: plan.landlordMinor, agencyMinor: netPayoutMinor, mode: "legacy" };
+    return { reservationId: rid, plan, direct: false, landlordMinor: plan.landlordMinor, agencyMinor: netPayoutMinor, mode: "legacy" };
   } catch (e) { console.error("planLandlordSplit failed - normal split used:", (e as Error).message); return null; }
 }
 
@@ -159,7 +186,8 @@ export async function onLandlordRentPaid(db: admin.firestore.Firestore, p: { ref
     const out = await db.runTransaction(async (t) => {
       const r = (await t.get(rref)).data(); if (!r) return null;
       const { deductions, takenMinor } = commitCut(r.deductions || [], lp.plan.applied);
-      t.update(rref, { deductions, updatedAt: nowIso() });
+      const rs = { ...((r.reservations ?? {}) as Rec) }; delete rs[lp.reservationId];
+      t.update(rref, { deductions, reservations: rs, updatedAt: nowIso() });
       return { r, deductions, takenMinor };
     });
     if (!out) return;
@@ -187,13 +215,45 @@ export async function payoutOwed(db: admin.firestore.Firestore, rec: Rec, why: s
   try {
     const r = await axios.post(`${PAYSTACK_API_BASE}/transfer`, { source: "balance", amount: total, recipient: rec.recipientCode, reference: ref, currency: "KES", reason: `Rent remittance ${rec.propertyName}`.slice(0, 90) }, { headers: hdr(), timeout: 30_000 });
     if (!r.data?.status) throw new Error(r.data?.message || "transfer refused");
-    await mark("paid");
-    await db.collection(PAYOUTS).doc(ref).set({ ref, key: rec.key, rootId: rec.rootId, propertyId: rec.propertyId, amountMinor: total, count: snap.size, why, transferCode: r.data?.data?.transfer_code ?? null, status: r.data?.data?.status ?? "pending", createdAt: nowIso() });
-    await notifyAll(db, rec, `Rent remittance: ${kes(total)} sent to ${maskAcct(rec.payout.accountNumber)} for ${rec.propertyName}.`, `Remitted ${kes(total)} to ${rec.landlord.name} (${rec.propertyName}).`, { kind: "payout", title: "Rent remitted" });
+    // Not "paid" yet: Paystack confirms with transfer.success (webhook) or we reconcile in the daily job.
+    await db.collection(PAYOUTS).doc(ref).set({ ref, key: rec.key, rootId: rec.rootId, propertyId: rec.propertyId, amountMinor: total, count: snap.size, why, transferCode: r.data?.data?.transfer_code ?? null, status: "pending", createdAt: nowIso() });
+    if (r.data?.data?.status === "success") await applyTransferResult(db, ref, "success");
     return { paidMinor: total, count: snap.size };
   } catch (e: any) {
     await mark("owed"); throw new HttpsError("failed-precondition", `Transfer failed: ${String(e?.response?.data?.message || e?.message || e).slice(0, 120)}`);
   }
+}
+
+/** transfer.success | failed | reversed. Idempotent: only acts while the payout is still "pending". */
+export async function applyTransferResult(db: admin.firestore.Firestore, ref: string, result: "success" | "failed" | "reversed"): Promise<void> {
+  const pref = db.doc(`${PAYOUTS}/${ref}`);
+  const p = await db.runTransaction(async (t) => { const d = (await t.get(pref)).data(); if (!d || d.status !== "pending") return null; t.update(pref, { status: result, settledAt: nowIso() }); return d; });
+  if (!p) return;
+  const rec = (await db.doc(`${RECS}/${p.key}`).get()).data(); if (!rec) return;
+  const led = await db.collection(LEDGER).where("payoutRef", "==", ref).limit(450).get();
+  const b = db.batch(); led.docs.forEach((d) => b.update(d.ref, { status: result === "success" ? "paid" : "owed" })); await b.commit();
+  if (result === "success") await notifyAll(db, rec, `Rent remittance: ${kes(p.amountMinor)} sent to ${maskAcct(rec.payout.accountNumber)} for ${rec.propertyName}.`, `Remitted ${kes(p.amountMinor)} to ${rec.landlord.name} (${rec.propertyName}).`, { kind: "payout", title: "Rent remitted" });
+  else {
+    const t = `ALERT: remittance of ${kes(p.amountMinor)} to ${rec.landlord.name} (${rec.propertyName}) ${result}. The amount is back in "owed" and will be retried; check the Paystack balance.`;
+    for (const ph of rec.notifyPhones || []) await sms(db, rec, ph, t);
+    for (const e of rec.notifyEmails || []) await mail(db, e, `Remittance ${result} - ${rec.propertyName}`, t);
+  }
+}
+export async function onLandlordTransferEvent(db: admin.firestore.Firestore, event: string, data: Rec): Promise<void> {
+  try { const ref = String(data?.reference ?? ""); if (!ref.startsWith("LLP_")) return; const r = event.replace("transfer.", ""); if (r === "success" || r === "failed" || r === "reversed") await applyTransferResult(db, ref, r); }
+  catch (e) { console.error("onLandlordTransferEvent", (e as Error).message); }
+}
+/** Daily safety net: payouts still pending after 2h are checked with Paystack; "paying" rows with no payout record (crash) go back to owed. */
+async function reconcilePayouts(db: admin.firestore.Firestore): Promise<void> {
+  const cutoff = new Date(Date.now() - 2 * 3600e3).toISOString();
+  const pend = await db.collection(PAYOUTS).where("status", "==", "pending").limit(100).get();
+  for (const d of pend.docs) {
+    if (String(d.data().createdAt) > cutoff) continue;
+    try { const r = await axios.get(`${PAYSTACK_API_BASE}/transfer/verify/${encodeURIComponent(d.id)}`, { headers: hdr(), timeout: 20_000 }); const st = String(r.data?.data?.status ?? ""); if (st === "success" || st === "failed" || st === "reversed") await applyTransferResult(db, d.id, st); }
+    catch (e: any) { if (e?.response?.status === 404) await applyTransferResult(db, d.id, "failed"); }
+  }
+  const stuck = await db.collection(LEDGER).where("status", "==", "paying").limit(200).get();
+  for (const d of stuck.docs) { const pr = d.data().payoutRef; if (pr && !(await db.doc(`${PAYOUTS}/${pr}`).get()).exists && String(d.data().createdAt) < cutoff) await d.ref.update({ status: "owed" }); }
 }
 
 // ---- staff API -------------------------------------------------------------------------------------------------------------
@@ -220,31 +280,45 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
       const x = (d.landlord ?? {}) as Rec; const propertyId = str(String(d.propertyId ?? ""), "propertyId", 40);
       const prop = (await db.doc(`users/${a.rootId}/properties/${propertyId}`).get()).data() ?? {};
       const officeId = String(d.officeId || prop.officeId || HO_OFFICE_ID); if (a.role !== "owner" && a.officeId !== officeId) throw forbidden();
-      const phone = checkSafaricomPhone(x.phone); if (!phone.ok) throw new HttpsError("invalid-argument", phone.message);
+      const email = String(x.email ?? "").trim().toLowerCase();
+      if (!isEmail(email)) throw new HttpsError("invalid-argument", "Landlord email is required: agreements, receipts and Landlord Watch codes are sent there.");
+      const rawPhone = String(x.phone ?? "").replace(/[\s-]/g, ""), kp = rawPhone ? checkSafaricomPhone(rawPhone) : null;
+      if (rawPhone && !kp?.ok && !/^\+\d{8,15}$/.test(rawPhone)) throw new HttpsError("invalid-argument", "Phone must be Safaricom (07...) or international (+1...), or left blank.");
+      const phoneVal = kp?.ok ? kp.e164 : rawPhone;
       const key = recKey(a.rootId, propertyId); const ref = db.doc(`${RECS}/${key}`); const old = (await ref.get()).data();
-      const spec = payoutSpec(x.payout ?? {}); const mode = d.mode === "legacy" ? "legacy" : "direct";
+      // Editing: a blank account number keeps the payout already set up (the client only ever sees it masked).
+      const payIn: Rec = x.payout?.accountNumber ? x.payout : old?.payout ? { channel: old.payout.channel, accountNumber: old.payout.accountNumber, bankCode: old.payout.bankCode, bankName: old.payout.bankName, accountName: old.payout.accountName } : (x.payout ?? {});
+      const spec = payoutSpec(payIn); const mode = d.mode === "legacy" ? "legacy" : "direct";
       const fp = `${spec.bank}|${spec.acct}|${mode}|${String(x.name)}`;
       const keep = old && old.payoutFp === fp && old.recipientCode && (mode !== "direct" || old.subaccountCode);
-      const draft: Rec = { key, rootId: a.rootId, propertyId, officeId, propertyName: String(d.propertyName || prop.name || "Property").slice(0, 120), propertyAddress: String(d.propertyAddress || prop.address || "").slice(0, 300), landlord: { name: str(String(x.name ?? ""), "landlord name", 120), phone: phone.e164, email: String(x.email ?? "").slice(0, 120), idNo: String(x.idNo ?? "").slice(0, 30), kraPin: String(x.kraPin ?? "").slice(0, 20), address: String(x.address ?? "").slice(0, 200) } };
+      const draft: Rec = { key, rootId: a.rootId, propertyId, officeId, propertyName: String(d.propertyName || prop.name || "Property").slice(0, 120), propertyAddress: String(d.propertyAddress || prop.address || "").slice(0, 300), landlord: { name: str(String(x.name ?? ""), "landlord name", 120), phone: phoneVal, email, idNo: String(x.idNo ?? "").slice(0, 30), kraPin: String(x.kraPin ?? "").slice(0, 20), address: String(x.address ?? "").slice(0, 200) } };
       const pay = keep ? { recipientCode: old!.recipientCode, subaccountCode: old!.subaccountCode } : await setupPayout(draft, spec, mode === "direct");
       const at = nowIso(); const deductions: Deduction[] = old?.deductions ?? [];
       const rec: Rec = {
         ...draft, status: "active", mode, commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
         startDate: /^\d{4}-\d{2}-\d{2}$/.test(String(d.startDate)) ? String(d.startDate) : today(), termMonths: num(d.termMonths, 1, 120, 12), noticeDays: num(d.noticeDays, 7, 180, 60),
         settlement: { collectByDay: num(d.settlement?.collectByDay, 1, 28, 5), ...(d.settlement?.settleOnDay ? { settleOnDay: num(d.settlement.settleOnDay, 1, 28, 10) } : { settleWithinDays: num(d.settlement?.settleWithinDays, 0, 30, 3) }) },
-        payout: { channel: String(x.payout?.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: x.payout?.bankName ?? null, accountName: String(x.payout?.accountName || x.name).slice(0, 100) },
+        payout: { channel: String(payIn.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: payIn.bankName ?? null, accountName: String(payIn.accountName || x.name).slice(0, 100) },
         payoutFp: fp, ...pay, extraTerms: String(d.extraTerms ?? "").slice(0, 1500), brand: d.brand && typeof d.brand === "object" ? { displayName: String(d.brand.displayName || "").slice(0, 80), address: String(d.brand.address || "").slice(0, 200), phone: String(d.brand.phone || "").slice(0, 30), email: String(d.brand.email || "").slice(0, 80), accent: String(d.brand.accent || "").slice(0, 7), logo: String(d.brand.logo || "").length < 300_000 ? String(d.brand.logo || "") : "" } : old?.brand ?? null,
         notifyPhones: [...new Set<string>([...(Array.isArray(d.notifyPhones) ? d.notifyPhones : []).map((p: string) => { const c = checkSafaricomPhone(p); return c.ok ? c.e164 : ""; }), ...(root.phone && checkSafaricomPhone(root.phone).ok ? [(checkSafaricomPhone(root.phone) as any).e164] : [])].filter(Boolean))],
+        notifyEmails: [...new Set<string>([...(Array.isArray(d.notifyEmails) ? d.notifyEmails : []).map((e: string) => String(e).trim().toLowerCase()), ...(typeof root.email === "string" ? [root.email.trim().toLowerCase()] : [])].filter(isEmail))],
+        reservations: old?.reservations ?? {},
         deductions: [...deductions, ...(Array.isArray(d.deductions) ? d.deductions : []).slice(0, 20).map((z: Rec, i: number): Deduction => { const m = Math.round(num(z.amount, 1, 1e8, 0) * 100); return { id: `d${Date.now().toString(36)}${i}`, label: str(String(z.label ?? "Deduction"), "label", 100), totalMinor: m, remainingMinor: m, createdAt: at, status: "open" }; }).filter((z: Deduction) => z.totalMinor > 0)],
         version: (old?.version ?? 0) + 1, agreementRef: old?.agreementRef ?? `LMA-${propertyId}-${at.slice(2, 10).replace(/-/g, "")}`, shortCode: old?.shortCode ?? null, createdBy: old?.createdBy ?? actorRef(a), createdAt: old?.createdAt ?? at, updatedAt: at,
       };
-      const { link, code } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
+      const { link, code, bytes } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
       await ref.set(rec);
       const au = auditEntry(db, a.rootId, { actor: actorRef(a), officeId, action: "landlord.save", entity: { kind: "landlord", id: key } as any, summary: `Landlord agreement v${rec.version} for ${rec.propertyName}` } as any); await db.batch().set(au.ref, au.data).commit();
       const agency = String(root.businessName || root.name || "Your agent");
-      await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1). Rent and deduction alerts will come to this number.`);
-      for (const p of rec.notifyPhones) await sms(db, rec, p, `Landlord agreement for ${rec.propertyName} (${rec.landlord.name}) generated: ${link}`);
-      return { landlord: view(rec), link, smsSent: true };
+      await sendAgreement(db, rec, link, bytes, agency);
+      // Keep the landlord details on the property too, so statements/transcripts can print them.
+      await db.doc(`users/${a.rootId}/properties/${propertyId}`).update({ landlordName: rec.landlord.name, landlordEmail: rec.landlord.email, landlordPhone: rec.landlord.phone, landlordIdNo: rec.landlord.idNo, landlordKraPin: rec.landlord.kraPin, landlordAddress: rec.landlord.address }).catch(() => undefined);
+      return { landlord: view(rec), link, smsSent: true, emailSent: true };
+    }
+    if (op === "resend") {
+      const { r } = await load(d.propertyId); const root = (await db.doc(`users/${a.rootId}`).get()).data() ?? {};
+      const [bytes] = await admin.storage().bucket().file(`landlordAgreements/${r.rootId}/${r.propertyId}.pdf`).download();
+      await sendAgreement(db, r, `${LINK_BASE}/${r.shortCode}`, bytes, root.internal === true ? "Samuhia" : String(root.businessName || root.name || "Your agent")); return { ok: true };
     }
     if (op === "addDeduction" || op === "cancelDeduction") {
       const { ref, r } = await load(d.propertyId); const at = nowIso();
@@ -264,6 +338,7 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
 
 // ---- daily remittance job ---------------------------------------------------------------------------------------------------
 export async function runLandlordPayouts(db: admin.firestore.Firestore, deadlineMs = Infinity): Promise<{ checked: number; paid: number }> {
+  await reconcilePayouts(db).catch((e) => console.error("reconcilePayouts", (e as Error).message));
   const day = Number(today().slice(8)); let checked = 0, paid = 0;
   const snap = await db.collection(RECS).where("status", "==", "active").where("mode", "==", "legacy").limit(1000).get();
   for (const s of snap.docs) {

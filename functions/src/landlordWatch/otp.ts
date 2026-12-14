@@ -11,16 +11,18 @@ const HOUR = 3_600_000;
 
 export interface OtpDeps {
   sendSms: (phoneE164: string, message: string) => Promise<boolean>;
+  /** Landlord Watch codes go by email (Brevo) whenever the owner has an email on file; SMS is only the fallback. */
+  sendEmail?: (to: string, subject: string, text: string) => Promise<boolean>;
   now: () => number;
   code: () => string;
 }
-export const defaultOtpDeps = (sendSms: OtpDeps["sendSms"]): OtpDeps => ({ sendSms, now: Date.now, code: () => String(crypto.randomInt(100000, 1000000)) });
+export const defaultOtpDeps = (sendSms: OtpDeps["sendSms"], sendEmail?: OtpDeps["sendEmail"]): OtpDeps => ({ sendSms, sendEmail, now: Date.now, code: () => String(crypto.randomInt(100000, 1000000)) });
 
 const otpDocId = (actorKey: string, scope: string) => lwHmac("otp-doc", `${actorKey}|${scope}`).slice(0, 40);
 
 export async function sendOtp(
   db: Db,
-  p: { actorKey: string; scope: string; ownerPhone: string; phoneKey: string; text: (code: string) => string },
+  p: { actorKey: string; scope: string; ownerPhone: string; ownerEmail?: string | null; phoneKey: string; text: (code: string) => string },
   deps: OtpDeps,
 ): Promise<{ expiresInSec: number; resendInSec: number }> {
   const ref = db.collection("lwOtp").doc(otpDocId(p.actorKey, p.scope));
@@ -44,7 +46,9 @@ export async function sendOtp(
   if (verdict?.kind === "cooldown") throw new LwError("LW_OTP_COOLDOWN", "Please wait before asking for another code.", { retryAfterSec: verdict.retry });
   if (verdict?.kind === "rate") throw new LwError("LW_RATE_LIMITED", "Too many codes requested. Try again later.", { retryAfterSec: verdict.retry });
 
-  const sent = await deps.sendSms(p.ownerPhone, p.text(code));
+  const sent = p.ownerEmail && deps.sendEmail
+    ? await deps.sendEmail(p.ownerEmail, "Your Landlord Watch verification code", p.text(code))
+    : p.ownerPhone.startsWith("+") ? await deps.sendSms(p.ownerPhone, p.text(code)) : false;
   if (!sent) {
     await ref.delete().catch(() => undefined);
     throw new LwError("LW_SMS_FAILED", "We could not send the code. Please try again in a moment.");

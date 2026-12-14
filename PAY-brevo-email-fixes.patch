@@ -1,0 +1,584 @@
+diff --git a/functions/scripts/add-secrets.sh b/functions/scripts/add-secrets.sh
+new file mode 100755
+index 0000000..a9476b9
+--- /dev/null
++++ b/functions/scripts/add-secrets.sh
+@@ -0,0 +1,34 @@
++#!/usr/bin/env bash
++# Adds/updates keys in the JSON secret "app-secrets-bundle" (merge: existing keys are kept, same-name keys are overwritten).
++# 1) Edit the KEY=VALUE lines below (leave a value empty to skip it).  2) Run:  bash scripts/add-secrets.sh [--dry-run]
++# Needs: gcloud (logged in, with Secret Manager access) and python3. Functions pick up the new version on their next deploy/cold start;
++# to apply immediately redeploy: firebase deploy --only functions:pmsLandlord,functions:paystackCallback,functions:lwApi
++set -euo pipefail
++PROJECT="${PROJECT:-plot-9fd6e}"
++SECRET="app-secrets-bundle"
++
++# ======== EDIT HERE ========
++declare -A NEW=(
++  [BREVO_API_KEY]=""                              # Brevo > SMTP & API > API keys (starts with xkeysib-)
++  [BREVO_SENDER_EMAIL]="noreply@mail.samuhia.co.ke" # must be on your authenticated domain
++  [BREVO_SENDER_NAME]="Samuhia"
++  # [ANOTHER_KEY]="value"
++)
++# ===========================
++
++CUR="$(gcloud secrets versions access latest --secret="$SECRET" --project="$PROJECT" 2>/dev/null || echo '{}')"
++export CUR; for k in "${!NEW[@]}"; do export "NEW_$k=${NEW[$k]}"; done
++MERGED="$(python3 - <<'PY'
++import json, os
++cur = json.loads(os.environ.get("CUR") or "{}")
++added = []
++for k, v in os.environ.items():
++    if k.startswith("NEW_") and v.strip():
++        cur[k[4:]] = v.strip(); added.append(k[4:])
++print(json.dumps(cur, separators=(",", ":")))
++import sys; print("keys set: " + ", ".join(sorted(added)) if added else "nothing to add", file=sys.stderr)
++PY
++)"
++if [[ "${1:-}" == "--dry-run" ]]; then echo "dry-run: bundle now has $(python3 -c 'import json,sys;print(len(json.loads(sys.argv[1])))' "$MERGED") keys, nothing written."; exit 0; fi
++printf '%s' "$MERGED" | gcloud secrets versions add "$SECRET" --project="$PROJECT" --data-file=- >/dev/null
++echo "Wrote a new version of $SECRET. Redeploy the functions that use it (or wait for a cold start)."
+diff --git a/functions/scripts/test-mail.sh b/functions/scripts/test-mail.sh
+new file mode 100755
+index 0000000..736302e
+--- /dev/null
++++ b/functions/scripts/test-mail.sh
+@@ -0,0 +1,16 @@
++#!/usr/bin/env bash
++# Sends one real test email through Brevo, using the same sender as the app. Usage:
++#   bash scripts/test-mail.sh you@example.com            (reads BREVO_API_KEY from the app-secrets-bundle via gcloud)
++#   BREVO_API_KEY=xkeysib-... bash scripts/test-mail.sh you@example.com
++# Prints the HTTP status and Brevo's reply (messageId on success).
++set -euo pipefail
++TO="${1:?usage: test-mail.sh recipient@email}"
++PROJECT="${PROJECT:-plot-9fd6e}"
++BUNDLE_JSON="$(gcloud secrets versions access latest --secret=app-secrets-bundle --project="$PROJECT" 2>/dev/null || echo '{}')"
++getk() { python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get(sys.argv[2],""))' "$BUNDLE_JSON" "$1"; }
++KEY="${BREVO_API_KEY:-$(getk BREVO_API_KEY)}"; FROM="${BREVO_SENDER_EMAIL:-$(getk BREVO_SENDER_EMAIL)}"; NAME="${BREVO_SENDER_NAME:-$(getk BREVO_SENDER_NAME)}"
++FROM="${FROM:-noreply@mail.samuhia.co.ke}"; NAME="${NAME:-Samuhia}"
++[[ -n "$KEY" ]] || { echo "No BREVO_API_KEY (set it with scripts/add-secrets.sh or export it)."; exit 1; }
++BODY="$(python3 -c 'import json,sys;print(json.dumps({"sender":{"name":sys.argv[2],"email":sys.argv[1]},"to":[{"email":sys.argv[3]}],"subject":"Samuhia test email","textContent":"If you can read this, Brevo sending works.","htmlContent":"<p>If you can read this, <b>Brevo sending works</b>.</p><p style=\"color:#6b7280;font-size:12px\">Powered by SAMUHIA</p>"}))' "$FROM" "$NAME" "$TO")"
++curl -sS -w '\nHTTP %{http_code}\n' -X POST https://api.brevo.com/v3/smtp/email -H "api-key: $KEY" -H 'content-type: application/json' -H 'accept: application/json' -d "$BODY"
++echo "Check the inbox (and spam) of $TO. Sender used: $NAME <$FROM>"
+diff --git a/functions/src/email/brevo.ts b/functions/src/email/brevo.ts
+new file mode 100644
+index 0000000..b47c6b4
+--- /dev/null
++++ b/functions/src/email/brevo.ts
+@@ -0,0 +1,47 @@
++// Transactional email through Brevo (https://developers.brevo.com/reference/sendtransacemail).
++// Secrets (in the app-secrets-bundle JSON): BREVO_API_KEY (required), BREVO_SENDER_EMAIL (default noreply@mail.samuhia.co.ke), BREVO_SENDER_NAME.
++// Free plan = 300 mails/day, so we stop at 270: notices stop at 240 so a Landlord Watch OTP can always still go out (OTPs may use the full 270).
++// Never throws. Callers must bind `secrets: BUNDLE_SECRETS`.
++import * as admin from "firebase-admin";
++import axios from "axios";
++import { bundleSecret } from "../secretsBundle";
++
++const API_KEY = bundleSecret("BREVO_API_KEY"), SENDER_EMAIL = bundleSecret("BREVO_SENDER_EMAIL"), SENDER_NAME = bundleSecret("BREVO_SENDER_NAME");
++export const DAILY_CAP = 270, NOTICE_CAP = 240;
++export type MailKind = "otp" | "notice";
++export interface MailAttachment { name: string; content: Buffer }
++export interface MailInput { to: string; toName?: string; subject: string; text: string; html?: string; kind?: MailKind; attachments?: MailAttachment[]; tag?: string }
++
++export const isEmail = (s: unknown): s is string => typeof s === "string" && /^[^\s@<>"]{1,64}@[^\s@<>"]{1,255}\.[a-z]{2,}$/i.test(s.trim()) && s.length <= 254;
++export const maskEmail = (e: string): string => { const [u, d] = e.split("@"); return `${u.slice(0, 1)}${"*".repeat(Math.max(2, Math.min(5, u.length - 1)))}@${d}`; };
++const esc = (s: string): string => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c] as string));
++const dayEat = (): string => new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
++
++/** Plain, responsive HTML wrapper. Body lines are escaped; a line starting with "https://" becomes a button. */
++export function emailHtml(title: string, lines: string[]): string {
++  const body = lines.map((l) => (/^https:\/\/\S+$/.test(l) ? `<p><a href="${esc(l)}" style="background:#7A3E8E;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;display:inline-block">Open</a></p>` : `<p style="margin:8px 0">${esc(l)}</p>`)).join("");
++  return `<div style="font:15px/1.5 Arial,sans-serif;color:#1f2937;max-width:560px;margin:auto;padding:16px"><h2 style="color:#7A3E8E;margin:0 0 12px">${esc(title)}</h2>${body}<hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0 8px"><div style="font-size:12px;color:#6b7280">Powered by SAMUHIA &middot; samuhia.co.ke</div></div>`;
++}
++
++/** Reserve one slot in today's quota. false = cap reached. */
++async function reserve(db: admin.firestore.Firestore, kind: MailKind): Promise<boolean> {
++  const ref = db.doc(`emailQuota/${dayEat()}`), cap = kind === "otp" ? DAILY_CAP : NOTICE_CAP;
++  return db.runTransaction(async (t) => { const n = Number((await t.get(ref)).data()?.count ?? 0); if (n >= cap) return false; t.set(ref, { count: n + 1, updatedAt: new Date().toISOString() }, { merge: true }); return true; });
++}
++const release = (db: admin.firestore.Firestore): Promise<unknown> => db.doc(`emailQuota/${dayEat()}`).set({ count: admin.firestore.FieldValue.increment(-1) }, { merge: true }).catch(() => undefined);
++
++export async function sendEmail(db: admin.firestore.Firestore, m: MailInput): Promise<boolean> {
++  try {
++    const to = String(m.to ?? "").trim().toLowerCase(); if (!isEmail(to)) return false;
++    const key = API_KEY.value(); if (!key) { console.error("sendEmail: BREVO_API_KEY missing from app-secrets-bundle"); return false; }
++    const kind = m.kind ?? "notice"; if (!(await reserve(db, kind))) { console.error(`sendEmail: daily cap reached, dropped ${kind} "${m.subject}"`); return false; }
++    try {
++      const r = await axios.post("https://api.brevo.com/v3/smtp/email", {
++        sender: { name: SENDER_NAME.value() || "Samuhia", email: SENDER_EMAIL.value() || "noreply@mail.samuhia.co.ke" },
++        to: [{ email: to, ...(m.toName ? { name: m.toName.slice(0, 80) } : {}) }], subject: m.subject.slice(0, 200), textContent: m.text, htmlContent: m.html ?? emailHtml(m.subject, m.text.split("\n")),
++        ...(m.attachments?.length ? { attachment: m.attachments.map((a) => ({ name: a.name, content: a.content.toString("base64") })) } : {}), ...(m.tag ? { tags: [m.tag.slice(0, 40)] } : {}),
++      }, { headers: { "api-key": key, "content-type": "application/json", accept: "application/json" }, timeout: 20_000 });
++      if (r.status >= 200 && r.status < 300) return true; await release(db); return false;
++    } catch (e: any) { await release(db); console.error("sendEmail failed:", e?.response?.status, JSON.stringify(e?.response?.data ?? e?.message).slice(0, 200)); return false; }
++  } catch (e: any) { console.error("sendEmail:", e?.message || e); return false; }
++}
+diff --git a/functions/src/index.ts b/functions/src/index.ts
+index 740253d..904ea9a 100644
+--- a/functions/src/index.ts
++++ b/functions/src/index.ts
+@@ -73,7 +73,8 @@ export { crQuote, crOrder, crCheckout, crStatus, crList, crServerApi, jobCrSched
+ // PMS agent accounts: the account holder's own plan + SMS payments (read-only callable).
+ export { pmsAccountingBilling } from "./pmsAccounting";
+ import { settleReportPayment, failReportPayment } from "./compliance/payments";
+-import { onLandlordRentPaid } from "./landlordMgmt";
++import { sendEmail } from "./email/brevo";
++import { onLandlordRentPaid, onLandlordTransferEvent } from "./landlordMgmt";
+ import { planDeskSmsCharge, recordSmsPurchaseEvent, releaseSmsReservationFor, releaseFirstPurchaseReservation } from "./desk/sms";
+ import { landlordRentSms, tenantRentSms, settlementDate } from "./desk/rentSettlement";
+ import { checkSafaricomPhone, toMsisdn } from "./phone/safaricom";
+@@ -2162,6 +2163,7 @@ export const paystackCallback = onRequest({
+     if (typeof event.event === "string" && event.event.startsWith("transfer.")) {
+       await handleLmmTransfer(event.event, (event as any).data);
+       await handleLmmxTransfer(event.event, (event as any).data);
++      await onLandlordTransferEvent(db, event.event, (event as any).data);
+     }
+ 
+     res.status(200).json({
+@@ -2747,6 +2749,7 @@ async function sendRentPaymentNotices(p: { reference: string; tx: Record<string,
+       const claim = await claimRentNotice(reference, "landlord");
+       if (claim) {
+         const r = await sendHostPinnacleSms({ mobile: landlordMobile.msisdn, message: sanitizeSmsText(landlordRentSms(facts)) });
++        if (agent.email) void sendEmail(db, { to: String(agent.email), subject: `Rent received - KES ${(facts.rentMinor / 100).toLocaleString("en-KE")}`, text: landlordRentSms(facts), kind: "notice", tag: "rent-landlord" });
+         if (r.success) await claim.update({ status: "sent" }); else { console.error(`Rent notice (landlord) failed for ${reference} -> ${landlordMobile.msisdn}: ${r.error}`); await claim.delete(); }
+       }
+     } else {
+@@ -2757,6 +2760,7 @@ async function sendRentPaymentNotices(p: { reference: string; tx: Record<string,
+     const tenantPhone = tenant.phone || tx.phone;
+     if (tenantPhone) {
+       const message = sanitizeSmsText(tenantRentSms(facts));
++      if (tenant.email) void sendEmail(db, { to: String(tenant.email), subject: "Rent payment received", text: message, kind: "notice", tag: "rent-tenant" });
+       const needed = Math.ceil(message.length / 144);
+       const claim = await claimRentNotice(reference, "tenant");
+       if (claim) {
+diff --git a/functions/src/landlordMgmt/index.ts b/functions/src/landlordMgmt/index.ts
+index 452e15a..1c45b5c 100644
+--- a/functions/src/landlordMgmt/index.ts
++++ b/functions/src/landlordMgmt/index.ts
+@@ -6,7 +6,7 @@
+ // Collections (server-only): pmsLandlords/{root}_{property}, pmsLandlordLedger/{reference}, pmsLandlordPayouts, lwNotices; links reuse leaseLinks.
+ import * as admin from "firebase-admin";
+ import axios from "axios";
+-import { randomInt } from "crypto";
++import { randomInt, randomUUID } from "crypto";
+ import { HttpsError, onCall } from "firebase-functions/v2/https";
+ import { onTaskDispatched } from "firebase-functions/v2/tasks";
+ import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
+@@ -17,6 +17,7 @@ import { auditEntry } from "../pmsMultiUser/audit";
+ import { nowIso, refundTokens, reserveTokens, sendSms } from "../pmsMultiUser/notify";
+ import { HO_OFFICE_ID } from "../pmsMultiUser/types";
+ import { checkSafaricomPhone } from "../phone/safaricom";
++import { emailHtml, isEmail, sendEmail } from "../email/brevo";
+ import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "../desk/paystack";
+ import { agreementHtml, type Brand } from "./agreementHtml";
+ import { BRAND_LOGOS } from "../credit/brandAssets";
+@@ -28,6 +29,7 @@ const LINK_BASE = (process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l")
+ const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+ const STAFF = ["owner", "office_admin", "manager", "agent"] as const;
+ const MANAGE = ["owner", "office_admin", "manager"] as const;
++const RESERVATION_TTL_MS = 30 * 60_000;
+ const MIN_AGENCY_MINOR = 100;   // KES 1 always stays with the agency side of a direct split (Paystack needs every share > 0)
+ type Rec = Record<string, any>;
+ const hdr = () => ({ Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, "Content-Type": "application/json" });
+@@ -94,17 +96,31 @@ async function sms(db: admin.firestore.Firestore, rec: Rec, phone: string, text:
+   if (!ok) await refundTokens(db, rec.rootId, rec.officeId || HO_OFFICE_ID, n);
+   return ok;
+ }
++const mail = (db: admin.firestore.Firestore, to: string, subject: string, text: string, attachments?: { name: string; content: Buffer }[]): Promise<boolean> =>
++  sendEmail(db, { to, subject, text, html: emailHtml(subject, text.split("\n")), kind: "notice", tag: "landlord", attachments });
++/** Landlord + agency numbers get SMS, landlord + agency emails get the same notice, and Landlord Watch gets a notice record. */
+ async function notifyAll(db: admin.firestore.Firestore, rec: Rec, landlordText: string, agencyText: string, notice: { kind: string; title: string }): Promise<void> {
+   try {
+     await sms(db, rec, rec.landlord.phone, landlordText);
++    if (rec.landlord.email) await mail(db, rec.landlord.email, `${notice.title} - ${rec.propertyName}`, landlordText);
+     for (const p of new Set<string>(rec.notifyPhones || [])) await sms(db, rec, p, agencyText);
++    for (const e of new Set<string>(rec.notifyEmails || [])) await mail(db, e, `${notice.title} - ${rec.propertyName}`, agencyText);
+     const prop = (await db.doc(`users/${rec.rootId}/properties/${rec.propertyId}`).get()).data();
+     if (prop?.ownerId) await db.collection(NOTICES).add({ ownerId: prop.ownerId, rootId: rec.rootId, propertyId: String(rec.propertyId), kind: notice.kind, title: notice.title, body: landlordText, createdAt: nowIso() });
+   } catch (e) { console.error("landlord notify", (e as Error).message); }
+ }
++/** Agreement goes both ways: SMS with link (Kenyan numbers) + email with the PDF attached, to the landlord and to the agency. */
++async function sendAgreement(db: admin.firestore.Firestore, rec: Rec, link: string, bytes: Buffer, agency: string): Promise<void> {
++  const fname = `Landlord-Management-Agreement-${String(rec.propertyName).replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}-${rec.agreementRef}.pdf`;
++  const att = [{ name: fname, content: bytes }];
++  await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1). Rent and deduction alerts will come to this number and your email.`);
++  if (rec.landlord.email) await mail(db, rec.landlord.email, `Your management agreement - ${rec.propertyName}`, `Hi ${first(rec.landlord.name)},\n${agency} has prepared the management agreement for ${rec.propertyName}. It is attached, and you can also open it here:\n${link}\nYou will receive rent, deduction and payout alerts by email${rec.landlord.phone && rec.landlord.phone.startsWith("+254") ? " and SMS" : ""}.`, att);
++  for (const p of rec.notifyPhones || []) await sms(db, rec, p, `Landlord agreement for ${rec.propertyName} (${rec.landlord.name}) generated: ${link}`);
++  for (const e of rec.notifyEmails || []) await mail(db, e, `Landlord agreement - ${rec.propertyName}`, `Agreement for ${rec.propertyName} (${rec.landlord.name}) v${rec.version}:\n${link}`, att);
++}
+ 
+ // ---- agreement ------------------------------------------------------------------------------------------------------------
+-async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<{ link: string; code: string }> {
++async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<{ link: string; code: string; bytes: Buffer }> {
+   const root = (await db.doc(`users/${rec.rootId}`).get()).data() ?? {};
+   const internal = root.internal === true;
+   const agencyName = String(root.businessName || root.companyName || root.name || "The Agency");
+@@ -128,23 +144,34 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
+   // Download name: agency + landlord agreement + property + ref (never "lease-xxxx").
+   const filename = docFileName(internal ? "Samuhia" : agencyName, "Landlord-Management-Agreement", rec.propertyName, rec.agreementRef);
+   await db.doc(`${LINKS}/${code}`).update({ filename, kind: "landlordAgreement" }).catch(() => undefined);
+-  return { link: `${LINK_BASE}/${code}`, code };
++  return { link: `${LINK_BASE}/${code}`, code, bytes };
+ }
+ const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };
+ 
+ // ---- split + payment hooks ------------------------------------------------------------------------------------------------
+-export interface LandlordSplit { plan: CutPlan; direct: boolean; landlordSub?: string; landlordMinor: number; agencyMinor: number; mode: string }
++export interface LandlordSplit { reservationId: string; plan: CutPlan; direct: boolean; landlordSub?: string; landlordMinor: number; agencyMinor: number; mode: string }
+ /** Called by initiateRentCharge. null = property not under a landlord agreement (normal flow). Never throws. */
+ export async function planLandlordSplit(db: admin.firestore.Firestore, rootId: string, propertyId: unknown, rentMinor: number, netPayoutMinor: number): Promise<LandlordSplit | null> {
+   try {
+     if (propertyId === null || propertyId === undefined || propertyId === "") return null;
+-    const r = (await db.doc(`${RECS}/${recKey(rootId, String(propertyId))}`).get()).data(); if (!r || r.status !== "active") return null;
+-    const plan = planCut(rentMinor, Number(r.commissionPct) || 0, r.deductions || []);
++    // Reserve what this charge will take (30 min), so two charges in flight can never plan the same deduction twice.
++    const ref = db.doc(`${RECS}/${recKey(rootId, String(propertyId))}`), rid = randomUUID().slice(0, 12), now = Date.now();
++    const out = await db.runTransaction(async (t) => {
++      const r = (await t.get(ref)).data(); if (!r || r.status !== "active") return null;
++      const live: Rec = Object.fromEntries(Object.entries((r.reservations ?? {}) as Rec).filter(([, v]) => now - Number(v.at) < RESERVATION_TTL_MS));
++      const held: Record<string, number> = {};
++      for (const v of Object.values(live)) for (const x of v.applied as { id: string; amountMinor: number }[]) held[x.id] = (held[x.id] ?? 0) + x.amountMinor;
++      const eff: Deduction[] = (r.deductions ?? []).map((x: Deduction) => ({ ...x, remainingMinor: Math.max(0, x.remainingMinor - (held[x.id] ?? 0)) }));
++      const plan = planCut(rentMinor, Number(r.commissionPct) || 0, eff);
++      t.update(ref, { reservations: { ...live, [rid]: { at: now, applied: plan.applied.map((x) => ({ id: x.id, amountMinor: x.amountMinor })) } } });
++      return { r, plan };
++    });
++    if (!out) return null; const { r, plan } = out;
+     if (r.mode === "direct" && typeof r.subaccountCode === "string" && r.subaccountCode.startsWith("ACCT_")) {
+       const landlordMinor = Math.max(0, Math.min(plan.landlordMinor, netPayoutMinor - MIN_AGENCY_MINOR));
+-      return { plan, direct: true, landlordSub: r.subaccountCode, landlordMinor, agencyMinor: netPayoutMinor - landlordMinor, mode: "direct" };
++      return { reservationId: rid, plan, direct: true, landlordSub: r.subaccountCode, landlordMinor, agencyMinor: netPayoutMinor - landlordMinor, mode: "direct" };
+     }
+-    return { plan, direct: false, landlordMinor: plan.landlordMinor, agencyMinor: netPayoutMinor, mode: "legacy" };
++    return { reservationId: rid, plan, direct: false, landlordMinor: plan.landlordMinor, agencyMinor: netPayoutMinor, mode: "legacy" };
+   } catch (e) { console.error("planLandlordSplit failed - normal split used:", (e as Error).message); return null; }
+ }
+ 
+@@ -159,7 +186,8 @@ export async function onLandlordRentPaid(db: admin.firestore.Firestore, p: { ref
+     const out = await db.runTransaction(async (t) => {
+       const r = (await t.get(rref)).data(); if (!r) return null;
+       const { deductions, takenMinor } = commitCut(r.deductions || [], lp.plan.applied);
+-      t.update(rref, { deductions, updatedAt: nowIso() });
++      const rs = { ...((r.reservations ?? {}) as Rec) }; delete rs[lp.reservationId];
++      t.update(rref, { deductions, reservations: rs, updatedAt: nowIso() });
+       return { r, deductions, takenMinor };
+     });
+     if (!out) return;
+@@ -187,15 +215,47 @@ export async function payoutOwed(db: admin.firestore.Firestore, rec: Rec, why: s
+   try {
+     const r = await axios.post(`${PAYSTACK_API_BASE}/transfer`, { source: "balance", amount: total, recipient: rec.recipientCode, reference: ref, currency: "KES", reason: `Rent remittance ${rec.propertyName}`.slice(0, 90) }, { headers: hdr(), timeout: 30_000 });
+     if (!r.data?.status) throw new Error(r.data?.message || "transfer refused");
+-    await mark("paid");
+-    await db.collection(PAYOUTS).doc(ref).set({ ref, key: rec.key, rootId: rec.rootId, propertyId: rec.propertyId, amountMinor: total, count: snap.size, why, transferCode: r.data?.data?.transfer_code ?? null, status: r.data?.data?.status ?? "pending", createdAt: nowIso() });
+-    await notifyAll(db, rec, `Rent remittance: ${kes(total)} sent to ${maskAcct(rec.payout.accountNumber)} for ${rec.propertyName}.`, `Remitted ${kes(total)} to ${rec.landlord.name} (${rec.propertyName}).`, { kind: "payout", title: "Rent remitted" });
++    // Not "paid" yet: Paystack confirms with transfer.success (webhook) or we reconcile in the daily job.
++    await db.collection(PAYOUTS).doc(ref).set({ ref, key: rec.key, rootId: rec.rootId, propertyId: rec.propertyId, amountMinor: total, count: snap.size, why, transferCode: r.data?.data?.transfer_code ?? null, status: "pending", createdAt: nowIso() });
++    if (r.data?.data?.status === "success") await applyTransferResult(db, ref, "success");
+     return { paidMinor: total, count: snap.size };
+   } catch (e: any) {
+     await mark("owed"); throw new HttpsError("failed-precondition", `Transfer failed: ${String(e?.response?.data?.message || e?.message || e).slice(0, 120)}`);
+   }
+ }
+ 
++/** transfer.success | failed | reversed. Idempotent: only acts while the payout is still "pending". */
++export async function applyTransferResult(db: admin.firestore.Firestore, ref: string, result: "success" | "failed" | "reversed"): Promise<void> {
++  const pref = db.doc(`${PAYOUTS}/${ref}`);
++  const p = await db.runTransaction(async (t) => { const d = (await t.get(pref)).data(); if (!d || d.status !== "pending") return null; t.update(pref, { status: result, settledAt: nowIso() }); return d; });
++  if (!p) return;
++  const rec = (await db.doc(`${RECS}/${p.key}`).get()).data(); if (!rec) return;
++  const led = await db.collection(LEDGER).where("payoutRef", "==", ref).limit(450).get();
++  const b = db.batch(); led.docs.forEach((d) => b.update(d.ref, { status: result === "success" ? "paid" : "owed" })); await b.commit();
++  if (result === "success") await notifyAll(db, rec, `Rent remittance: ${kes(p.amountMinor)} sent to ${maskAcct(rec.payout.accountNumber)} for ${rec.propertyName}.`, `Remitted ${kes(p.amountMinor)} to ${rec.landlord.name} (${rec.propertyName}).`, { kind: "payout", title: "Rent remitted" });
++  else {
++    const t = `ALERT: remittance of ${kes(p.amountMinor)} to ${rec.landlord.name} (${rec.propertyName}) ${result}. The amount is back in "owed" and will be retried; check the Paystack balance.`;
++    for (const ph of rec.notifyPhones || []) await sms(db, rec, ph, t);
++    for (const e of rec.notifyEmails || []) await mail(db, e, `Remittance ${result} - ${rec.propertyName}`, t);
++  }
++}
++export async function onLandlordTransferEvent(db: admin.firestore.Firestore, event: string, data: Rec): Promise<void> {
++  try { const ref = String(data?.reference ?? ""); if (!ref.startsWith("LLP_")) return; const r = event.replace("transfer.", ""); if (r === "success" || r === "failed" || r === "reversed") await applyTransferResult(db, ref, r); }
++  catch (e) { console.error("onLandlordTransferEvent", (e as Error).message); }
++}
++/** Daily safety net: payouts still pending after 2h are checked with Paystack; "paying" rows with no payout record (crash) go back to owed. */
++async function reconcilePayouts(db: admin.firestore.Firestore): Promise<void> {
++  const cutoff = new Date(Date.now() - 2 * 3600e3).toISOString();
++  const pend = await db.collection(PAYOUTS).where("status", "==", "pending").limit(100).get();
++  for (const d of pend.docs) {
++    if (String(d.data().createdAt) > cutoff) continue;
++    try { const r = await axios.get(`${PAYSTACK_API_BASE}/transfer/verify/${encodeURIComponent(d.id)}`, { headers: hdr(), timeout: 20_000 }); const st = String(r.data?.data?.status ?? ""); if (st === "success" || st === "failed" || st === "reversed") await applyTransferResult(db, d.id, st); }
++    catch (e: any) { if (e?.response?.status === 404) await applyTransferResult(db, d.id, "failed"); }
++  }
++  const stuck = await db.collection(LEDGER).where("status", "==", "paying").limit(200).get();
++  for (const d of stuck.docs) { const pr = d.data().payoutRef; if (pr && !(await db.doc(`${PAYOUTS}/${pr}`).get()).exists && String(d.data().createdAt) < cutoff) await d.ref.update({ status: "owed" }); }
++}
++
+ // ---- staff API -------------------------------------------------------------------------------------------------------------
+ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSeconds: 180, maxInstances: 10, cors: true, secrets: BUNDLE_SECRETS },
+   async (req): Promise<Record<string, unknown>> => {
+@@ -220,31 +280,45 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
+       const x = (d.landlord ?? {}) as Rec; const propertyId = str(String(d.propertyId ?? ""), "propertyId", 40);
+       const prop = (await db.doc(`users/${a.rootId}/properties/${propertyId}`).get()).data() ?? {};
+       const officeId = String(d.officeId || prop.officeId || HO_OFFICE_ID); if (a.role !== "owner" && a.officeId !== officeId) throw forbidden();
+-      const phone = checkSafaricomPhone(x.phone); if (!phone.ok) throw new HttpsError("invalid-argument", phone.message);
++      const email = String(x.email ?? "").trim().toLowerCase();
++      if (!isEmail(email)) throw new HttpsError("invalid-argument", "Landlord email is required: agreements, receipts and Landlord Watch codes are sent there.");
++      const rawPhone = String(x.phone ?? "").replace(/[\s-]/g, ""), kp = rawPhone ? checkSafaricomPhone(rawPhone) : null;
++      if (rawPhone && !kp?.ok && !/^\+\d{8,15}$/.test(rawPhone)) throw new HttpsError("invalid-argument", "Phone must be Safaricom (07...) or international (+1...), or left blank.");
++      const phoneVal = kp?.ok ? kp.e164 : rawPhone;
+       const key = recKey(a.rootId, propertyId); const ref = db.doc(`${RECS}/${key}`); const old = (await ref.get()).data();
+-      const spec = payoutSpec(x.payout ?? {}); const mode = d.mode === "legacy" ? "legacy" : "direct";
++      // Editing: a blank account number keeps the payout already set up (the client only ever sees it masked).
++      const payIn: Rec = x.payout?.accountNumber ? x.payout : old?.payout ? { channel: old.payout.channel, accountNumber: old.payout.accountNumber, bankCode: old.payout.bankCode, bankName: old.payout.bankName, accountName: old.payout.accountName } : (x.payout ?? {});
++      const spec = payoutSpec(payIn); const mode = d.mode === "legacy" ? "legacy" : "direct";
+       const fp = `${spec.bank}|${spec.acct}|${mode}|${String(x.name)}`;
+       const keep = old && old.payoutFp === fp && old.recipientCode && (mode !== "direct" || old.subaccountCode);
+-      const draft: Rec = { key, rootId: a.rootId, propertyId, officeId, propertyName: String(d.propertyName || prop.name || "Property").slice(0, 120), propertyAddress: String(d.propertyAddress || prop.address || "").slice(0, 300), landlord: { name: str(String(x.name ?? ""), "landlord name", 120), phone: phone.e164, email: String(x.email ?? "").slice(0, 120), idNo: String(x.idNo ?? "").slice(0, 30), kraPin: String(x.kraPin ?? "").slice(0, 20), address: String(x.address ?? "").slice(0, 200) } };
++      const draft: Rec = { key, rootId: a.rootId, propertyId, officeId, propertyName: String(d.propertyName || prop.name || "Property").slice(0, 120), propertyAddress: String(d.propertyAddress || prop.address || "").slice(0, 300), landlord: { name: str(String(x.name ?? ""), "landlord name", 120), phone: phoneVal, email, idNo: String(x.idNo ?? "").slice(0, 30), kraPin: String(x.kraPin ?? "").slice(0, 20), address: String(x.address ?? "").slice(0, 200) } };
+       const pay = keep ? { recipientCode: old!.recipientCode, subaccountCode: old!.subaccountCode } : await setupPayout(draft, spec, mode === "direct");
+       const at = nowIso(); const deductions: Deduction[] = old?.deductions ?? [];
+       const rec: Rec = {
+         ...draft, status: "active", mode, commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
+         startDate: /^\d{4}-\d{2}-\d{2}$/.test(String(d.startDate)) ? String(d.startDate) : today(), termMonths: num(d.termMonths, 1, 120, 12), noticeDays: num(d.noticeDays, 7, 180, 60),
+         settlement: { collectByDay: num(d.settlement?.collectByDay, 1, 28, 5), ...(d.settlement?.settleOnDay ? { settleOnDay: num(d.settlement.settleOnDay, 1, 28, 10) } : { settleWithinDays: num(d.settlement?.settleWithinDays, 0, 30, 3) }) },
+-        payout: { channel: String(x.payout?.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: x.payout?.bankName ?? null, accountName: String(x.payout?.accountName || x.name).slice(0, 100) },
++        payout: { channel: String(payIn.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: payIn.bankName ?? null, accountName: String(payIn.accountName || x.name).slice(0, 100) },
+         payoutFp: fp, ...pay, extraTerms: String(d.extraTerms ?? "").slice(0, 1500), brand: d.brand && typeof d.brand === "object" ? { displayName: String(d.brand.displayName || "").slice(0, 80), address: String(d.brand.address || "").slice(0, 200), phone: String(d.brand.phone || "").slice(0, 30), email: String(d.brand.email || "").slice(0, 80), accent: String(d.brand.accent || "").slice(0, 7), logo: String(d.brand.logo || "").length < 300_000 ? String(d.brand.logo || "") : "" } : old?.brand ?? null,
+         notifyPhones: [...new Set<string>([...(Array.isArray(d.notifyPhones) ? d.notifyPhones : []).map((p: string) => { const c = checkSafaricomPhone(p); return c.ok ? c.e164 : ""; }), ...(root.phone && checkSafaricomPhone(root.phone).ok ? [(checkSafaricomPhone(root.phone) as any).e164] : [])].filter(Boolean))],
++        notifyEmails: [...new Set<string>([...(Array.isArray(d.notifyEmails) ? d.notifyEmails : []).map((e: string) => String(e).trim().toLowerCase()), ...(typeof root.email === "string" ? [root.email.trim().toLowerCase()] : [])].filter(isEmail))],
++        reservations: old?.reservations ?? {},
+         deductions: [...deductions, ...(Array.isArray(d.deductions) ? d.deductions : []).slice(0, 20).map((z: Rec, i: number): Deduction => { const m = Math.round(num(z.amount, 1, 1e8, 0) * 100); return { id: `d${Date.now().toString(36)}${i}`, label: str(String(z.label ?? "Deduction"), "label", 100), totalMinor: m, remainingMinor: m, createdAt: at, status: "open" }; }).filter((z: Deduction) => z.totalMinor > 0)],
+         version: (old?.version ?? 0) + 1, agreementRef: old?.agreementRef ?? `LMA-${propertyId}-${at.slice(2, 10).replace(/-/g, "")}`, shortCode: old?.shortCode ?? null, createdBy: old?.createdBy ?? actorRef(a), createdAt: old?.createdAt ?? at, updatedAt: at,
+       };
+-      const { link, code } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
++      const { link, code, bytes } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
+       await ref.set(rec);
+       const au = auditEntry(db, a.rootId, { actor: actorRef(a), officeId, action: "landlord.save", entity: { kind: "landlord", id: key } as any, summary: `Landlord agreement v${rec.version} for ${rec.propertyName}` } as any); await db.batch().set(au.ref, au.data).commit();
+       const agency = String(root.businessName || root.name || "Your agent");
+-      await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1). Rent and deduction alerts will come to this number.`);
+-      for (const p of rec.notifyPhones) await sms(db, rec, p, `Landlord agreement for ${rec.propertyName} (${rec.landlord.name}) generated: ${link}`);
+-      return { landlord: view(rec), link, smsSent: true };
++      await sendAgreement(db, rec, link, bytes, agency);
++      // Keep the landlord details on the property too, so statements/transcripts can print them.
++      await db.doc(`users/${a.rootId}/properties/${propertyId}`).update({ landlordName: rec.landlord.name, landlordEmail: rec.landlord.email, landlordPhone: rec.landlord.phone, landlordIdNo: rec.landlord.idNo, landlordKraPin: rec.landlord.kraPin, landlordAddress: rec.landlord.address }).catch(() => undefined);
++      return { landlord: view(rec), link, smsSent: true, emailSent: true };
++    }
++    if (op === "resend") {
++      const { r } = await load(d.propertyId); const root = (await db.doc(`users/${a.rootId}`).get()).data() ?? {};
++      const [bytes] = await admin.storage().bucket().file(`landlordAgreements/${r.rootId}/${r.propertyId}.pdf`).download();
++      await sendAgreement(db, r, `${LINK_BASE}/${r.shortCode}`, bytes, root.internal === true ? "Samuhia" : String(root.businessName || root.name || "Your agent")); return { ok: true };
+     }
+     if (op === "addDeduction" || op === "cancelDeduction") {
+       const { ref, r } = await load(d.propertyId); const at = nowIso();
+@@ -264,6 +338,7 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
+ 
+ // ---- daily remittance job ---------------------------------------------------------------------------------------------------
+ export async function runLandlordPayouts(db: admin.firestore.Firestore, deadlineMs = Infinity): Promise<{ checked: number; paid: number }> {
++  await reconcilePayouts(db).catch((e) => console.error("reconcilePayouts", (e as Error).message));
+   const day = Number(today().slice(8)); let checked = 0, paid = 0;
+   const snap = await db.collection(RECS).where("status", "==", "active").where("mode", "==", "legacy").limit(1000).get();
+   for (const s of snap.docs) {
+diff --git a/functions/src/landlordWatch/api.ts b/functions/src/landlordWatch/api.ts
+index 6452b5c..55db360 100644
+--- a/functions/src/landlordWatch/api.ts
++++ b/functions/src/landlordWatch/api.ts
+@@ -10,6 +10,7 @@ import { type Actor, actorFromBot, actorFromCallable } from "./actors";
+ import { LwError, toBotError, toHttpsError } from "./errors";
+ import { safeEqual } from "./keys";
+ import { defaultOtpDeps } from "./otp";
++import { emailHtml, sendEmail } from "../email/brevo";
+ import { htmlToPdf } from "./pdf";
+ import { paystackPort, settleTranscriptPayment } from "./payments";
+ import * as svc from "./service";
+@@ -26,7 +27,7 @@ const SECRETS = BUNDLE_SECRETS;
+ export function defaultDeps(): Deps {
+   return {
+     db: plotDb(),
+-    otp: defaultOtpDeps(sendHpSmsChecked),
++    otp: defaultOtpDeps(sendHpSmsChecked, (to, subject, text) => sendEmail(plotDb(), { to, subject, text, kind: "otp", tag: "lw-otp", html: emailHtml(subject, text.split("\n")) })),
+     now: () => new Date(),
+     pdf: htmlToPdf,
+     storage: {
+diff --git a/functions/src/landlordWatch/data.ts b/functions/src/landlordWatch/data.ts
+index bc352d9..a4d55cd 100644
+--- a/functions/src/landlordWatch/data.ts
++++ b/functions/src/landlordWatch/data.ts
+@@ -13,6 +13,9 @@ export interface OwnerRef {
+   ownerId: string; userId: string; propertyId: string;
+   /** E.164 owner phone on the property, or null if the owner never added one. */
+   ownerPhone: string | null;
++  /** Landlord email the agency recorded (abroad landlords have no Safaricom number). Codes go here first. */
++  ownerEmail: string | null;
++  landlordName: string | null;
+   property: RawProperty;
+ }
+ 
+@@ -27,9 +30,14 @@ export async function resolveOwner(db: Db, ownerId: string): Promise<OwnerRef |
+   // Defence in depth: the property document must still carry this owner id.
+   if (!p || p.deleted === true || p.ownerId !== ownerId) return null;
+   const phone = str(p.ownerPhone);
++  const ll = (await db.collection("pmsLandlords").doc(`${userId}_${propertyId}`).get()).data();
++  const email = str(ll?.landlord?.email) ?? str(p.landlordEmail) ?? str(p.ownerEmail);
++  const okEmail = email && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email) ? email.toLowerCase() : null;
++  const okPhone = phone && /^\+254[17]\d{8}$/.test(phone) ? phone : null;
+   return {
+     ownerId, userId, propertyId,
+-    ownerPhone: phone && /^\+254[17]\d{8}$/.test(phone) ? phone : null,
++    // Identity key for unlock/rate-limit scoping: the Kenyan phone when there is one, else "email:<address>" (abroad landlords).
++    ownerPhone: okPhone ?? (okEmail ? `email:${okEmail}` : null), ownerEmail: okEmail, landlordName: str(ll?.landlord?.name) ?? str(p.landlordName),
+     property: {
+       name: str(p.name) ?? "Property", address: str(p.address), maxUnits: Math.max(0, num(p.maxUnits)),
+       commissionRatePct: Math.max(0, num(p.agentCommissionRate)), managedByAgency: num(p.agentCommissionRate) > 0,
+diff --git a/functions/src/landlordWatch/otp.ts b/functions/src/landlordWatch/otp.ts
+index 2148d0c..aef8c89 100644
+--- a/functions/src/landlordWatch/otp.ts
++++ b/functions/src/landlordWatch/otp.ts
+@@ -11,16 +11,18 @@ const HOUR = 3_600_000;
+ 
+ export interface OtpDeps {
+   sendSms: (phoneE164: string, message: string) => Promise<boolean>;
++  /** Landlord Watch codes go by email (Brevo) whenever the owner has an email on file; SMS is only the fallback. */
++  sendEmail?: (to: string, subject: string, text: string) => Promise<boolean>;
+   now: () => number;
+   code: () => string;
+ }
+-export const defaultOtpDeps = (sendSms: OtpDeps["sendSms"]): OtpDeps => ({ sendSms, now: Date.now, code: () => String(crypto.randomInt(100000, 1000000)) });
++export const defaultOtpDeps = (sendSms: OtpDeps["sendSms"], sendEmail?: OtpDeps["sendEmail"]): OtpDeps => ({ sendSms, sendEmail, now: Date.now, code: () => String(crypto.randomInt(100000, 1000000)) });
+ 
+ const otpDocId = (actorKey: string, scope: string) => lwHmac("otp-doc", `${actorKey}|${scope}`).slice(0, 40);
+ 
+ export async function sendOtp(
+   db: Db,
+-  p: { actorKey: string; scope: string; ownerPhone: string; phoneKey: string; text: (code: string) => string },
++  p: { actorKey: string; scope: string; ownerPhone: string; ownerEmail?: string | null; phoneKey: string; text: (code: string) => string },
+   deps: OtpDeps,
+ ): Promise<{ expiresInSec: number; resendInSec: number }> {
+   const ref = db.collection("lwOtp").doc(otpDocId(p.actorKey, p.scope));
+@@ -44,7 +46,9 @@ export async function sendOtp(
+   if (verdict?.kind === "cooldown") throw new LwError("LW_OTP_COOLDOWN", "Please wait before asking for another code.", { retryAfterSec: verdict.retry });
+   if (verdict?.kind === "rate") throw new LwError("LW_RATE_LIMITED", "Too many codes requested. Try again later.", { retryAfterSec: verdict.retry });
+ 
+-  const sent = await deps.sendSms(p.ownerPhone, p.text(code));
++  const sent = p.ownerEmail && deps.sendEmail
++    ? await deps.sendEmail(p.ownerEmail, "Your Landlord Watch verification code", p.text(code))
++    : p.ownerPhone.startsWith("+") ? await deps.sendSms(p.ownerPhone, p.text(code)) : false;
+   if (!sent) {
+     await ref.delete().catch(() => undefined);
+     throw new LwError("LW_SMS_FAILED", "We could not send the code. Please try again in a moment.");
+diff --git a/functions/src/landlordWatch/service.ts b/functions/src/landlordWatch/service.ts
+index f210860..14ed5b1 100644
+--- a/functions/src/landlordWatch/service.ts
++++ b/functions/src/landlordWatch/service.ts
+@@ -13,6 +13,7 @@ import { LwError } from "./errors";
+ import { currentMonth, isMonth, maskName, maskPhone } from "./format";
+ import { lwHmac, randomHex } from "./keys";
+ import { etagOf, maskSnapshot } from "./mask";
++import { maskEmail } from "../email/brevo";
+ import { otpText, type OtpDeps, sendOtp, verifyOtp } from "./otp";
+ import { renderTranscriptHtml } from "./transcriptHtml";
+ import type { Connection, Lang, Quota, Snapshot, TranscriptRequest, TranscriptState } from "./types";
+@@ -86,7 +87,7 @@ export async function lookupProperty(ctx: Ctx, p: { ownerId: unknown }) {
+       ownerId,
+       name: masked ? maskName(ref.property.name) : ref.property.name,
+       address: ref.property.address ? (masked ? "••••••••" : ref.property.address) : null,
+-      ownerPhoneMasked: ref.ownerPhone ? maskPhone(ref.ownerPhone) : "",
++      ownerPhoneMasked: ref.ownerEmail ? maskEmail(ref.ownerEmail) : ref.ownerPhone ? maskPhone(ref.ownerPhone) : "",
+       managedByAgency: ref.property.managedByAgency,
+     },
+   };
+@@ -124,8 +125,8 @@ export async function unlockSendOtp(ctx: Ctx, p: { ownerId: unknown }) {
+   await assertAccess(ctx, ownerId);
+   if (!ref.ownerPhone) throw new LwError("LW_NO_PHONE_ON_FILE", "This property has no owner phone number yet.");
+   const pk = phoneKey(ref.ownerPhone);
+-  const r = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `unlock:${pk}`, ownerPhone: ref.ownerPhone, phoneKey: pk, text: (c) => otpText(ctx.lang, "unlock", c) }, ctx.deps.otp);
+-  return { sentTo: maskPhone(ref.ownerPhone), ...r };
++  const r = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `unlock:${pk}`, ownerPhone: ref.ownerPhone, ownerEmail: ref.ownerEmail, phoneKey: pk, text: (c) => otpText(ctx.lang, "unlock", c) }, ctx.deps.otp);
++  return { sentTo: ref.ownerEmail ? maskEmail(ref.ownerEmail) : maskPhone(ref.ownerPhone), ...r };
+ }
+ 
+ export async function unlockVerifyOtp(ctx: Ctx, p: { ownerId: unknown; code: unknown }) {
+@@ -250,9 +251,9 @@ export async function transcriptStart(ctx: Ctx, p: { ownerId: unknown; month: un
+     month, lang: ctx.lang, state: "otp_pending", priceKes: quota.nextPriceKes, createdAt: now.getTime(), otpSentAt: now.getTime(),
+   };
+   const pk = phoneKey(ref.ownerPhone);
+-  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${requestId}`, ownerPhone: ref.ownerPhone, phoneKey: pk, text: (c) => otpText(ctx.lang, "download", c) }, ctx.deps.otp);
++  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${requestId}`, ownerPhone: ref.ownerPhone, ownerEmail: ref.ownerEmail, phoneKey: pk, text: (c) => otpText(ctx.lang, "download", c) }, ctx.deps.otp);
+   await reqRef(ctx.deps.db, requestId).set(doc);
+-  return present(ctx, doc, { sentTo: maskPhone(ref.ownerPhone), ...sent });
++  return present(ctx, doc, { sentTo: ref.ownerEmail ? maskEmail(ref.ownerEmail) : maskPhone(ref.ownerPhone), ...sent });
+ }
+ 
+ export async function transcriptResendOtp(ctx: Ctx, p: { requestId: unknown }) {
+@@ -261,8 +262,8 @@ export async function transcriptResendOtp(ctx: Ctx, p: { requestId: unknown }) {
+   if (ctx.deps.now().getTime() - d.createdAt > TRANSCRIPT_REQUEST_TTL_MS) { await reqRef(ctx.deps.db, d.requestId).update({ state: "expired" }); throw new LwError("LW_OTP_EXPIRED", "This request has expired. Please start again."); }
+   const ref = await owner(ctx, d.ownerId);
+   if (!ref.ownerPhone) throw new LwError("LW_NO_PHONE_ON_FILE", "This property has no owner phone number yet.");
+-  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${d.requestId}`, ownerPhone: ref.ownerPhone, phoneKey: phoneKey(ref.ownerPhone), text: (c) => otpText(d.lang, "download", c) }, ctx.deps.otp);
+-  return { sentTo: maskPhone(ref.ownerPhone), ...sent };
++  const sent = await sendOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `download:${d.requestId}`, ownerPhone: ref.ownerPhone, ownerEmail: ref.ownerEmail, phoneKey: phoneKey(ref.ownerPhone), text: (c) => otpText(d.lang, "download", c) }, ctx.deps.otp);
++  return { sentTo: ref.ownerEmail ? maskEmail(ref.ownerEmail) : maskPhone(ref.ownerPhone), ...sent };
+ }
+ 
+ /** Takes the month's free allowance if one is left (transaction, so two requests cannot both take it). */
+@@ -312,7 +313,7 @@ async function generate(ctx: Ctx, d: ReqDoc): Promise<string> {
+   const base = d.channel === "cyber" ? maskSnapshot(open, "tenant") : open;
+   // Tenant phone numbers are never printed.
+   const snap: Snapshot = { ...base, tenants: base.tenants.map((t) => ({ ...t, phone: maskPhone(t.phone) })) };
+-  const html = renderTranscriptHtml(snap, { lang: d.lang, requestId: d.requestId, generatedAt: ctx.deps.now() });
++  const html = renderTranscriptHtml(snap, { landlordName: ref.landlordName, lang: d.lang, requestId: d.requestId, generatedAt: ctx.deps.now() });
+   const pdf = await ctx.deps.pdf(html, "Landlord Watch", d.lang === "sw" ? "Ukurasa" : "Page");
+   const path = `landlord-watch/transcripts/${d.ownerId}/${d.month}/${d.requestId}.pdf`;
+   await ctx.deps.storage.save(path, pdf);
+diff --git a/functions/src/landlordWatch/transcriptHtml.ts b/functions/src/landlordWatch/transcriptHtml.ts
+index 36b876c..346e7ff 100644
+--- a/functions/src/landlordWatch/transcriptHtml.ts
++++ b/functions/src/landlordWatch/transcriptHtml.ts
+@@ -56,7 +56,7 @@ const CSS = `
+   .st-paid { color: #166534; font-weight: 700; } .st-partial { color: #92400e; font-weight: 700; } .st-unpaid { color: #b91c1c; font-weight: 700; } .st-no_invoice, .st-masked { color: #64748b; }
+ `;
+ 
+-export function renderTranscriptHtml(snap: Snapshot, o: { lang: Lang; requestId: string; generatedAt: Date }): string {
++export function renderTranscriptHtml(snap: Snapshot, o: { lang: Lang; requestId: string; generatedAt: Date; landlordName?: string | null }): string {
+   const t = T[o.lang];
+   const s = snap.summary;
+   const st = s.statement;
+@@ -80,7 +80,7 @@ export function renderTranscriptHtml(snap: Snapshot, o: { lang: Lang; requestId:
+     <div class="meta" style="text-align:right"><div>${esc(t.generated)}: <b>${esc(gen)}</b></div><div>${esc(t.ref)}: <b>${esc(o.requestId.slice(0, 8).toUpperCase())}</b></div></div>
+   </div>
+   <h1>${esc(t.title)}: ${esc(monthLabel(snap.month, o.lang))}</h1>
+-  <div class="meta">${esc(t.property)}: <b>${esc(snap.property.name)}</b>${snap.property.address ? ` · ${esc(snap.property.address)}` : ""} · ${esc(t.owner)}: <b>${esc(snap.ownerId)}</b></div>
++  <div class="meta">${esc(t.property)}: <b>${esc(snap.property.name)}</b>${snap.property.address ? ` · ${esc(snap.property.address)}` : ""} · ${esc(t.owner)}: <b>${esc(snap.ownerId)}</b>${o.landlordName ? ` · ${o.lang === "sw" ? "Mwenye nyumba" : "Landlord"}: <b>${esc(o.landlordName)}</b>` : ""}</div>
+   <div style="margin-top:8px"><span class="badge ${st.source === "agent" ? "agent" : "est"}">${esc(st.source === "agent" ? t.agentStatement : t.estimate)}</span></div>
+   ${st.source === "estimate" ? `<div class="note">${esc(t.estimateNote)}</div>` : ""}
+ 
+diff --git a/functions/src/pmsMultiUser/notify.ts b/functions/src/pmsMultiUser/notify.ts
+index 20d9d2a..b7a51c5 100644
+--- a/functions/src/pmsMultiUser/notify.ts
++++ b/functions/src/pmsMultiUser/notify.ts
+@@ -2,6 +2,7 @@
+ import * as admin from "firebase-admin";
+ import { sendHpSms } from "../hpSms";
+ import { checkSafaricomPhone } from "../phone/safaricom";
++import { sendEmail } from "../email/brevo";
+ import { HO_OFFICE_ID, type NotificationDoc } from "./types";
+ 
+ export const nowIso = (): string => new Date().toISOString();
+@@ -14,7 +15,18 @@ export function notificationSet(db: admin.firestore.Firestore, rootId: string, i
+ 
+ export async function notifyOnce(db: admin.firestore.Firestore, rootId: string, id: string, n: Omit<NotificationDoc, "id" | "createdAt">): Promise<void> {
+   const { ref, data } = notificationSet(db, rootId, id, n);
+-  try { await ref.create(data); } catch (e: any) { if (e?.code !== 6) throw e; }   // 6 = ALREADY_EXISTS
++  try { await ref.create(data); } catch (e: any) { if (e?.code === 6) return; throw e; }   // 6 = ALREADY_EXISTS: nothing new, no second email
++  const to = await emailOf(db, n.toUid); if (to) await sendEmail(db, { to, subject: n.title, text: n.body, kind: "notice", tag: `pms-${n.kind}` });
++}
++
++/** Email of a person: member doc first, then users doc (owner). "" when unknown. */
++export async function emailOf(db: admin.firestore.Firestore, uid: string): Promise<string> {
++  try {
++    for (const c of ["pms_officers", "pms_agents", "pms_staff"]) { const e = (await db.doc(`${c}/${uid}`).get()).data()?.email; if (typeof e === "string" && e) return e; }
++    const u = await db.doc(`users/${uid}`).get(); if (u.exists && u.data()?.email) return String(u.data()!.email);
++    const byAuth = await db.collection("users").where("firebaseAuthUid", "==", uid).limit(1).get();
++    return byAuth.empty ? "" : String(byAuth.docs[0].data().email ?? "");
++  } catch { return ""; }
+ }
+ 
+ /** The people who must hear about something in an office: its admin (not HO) and the owner. */

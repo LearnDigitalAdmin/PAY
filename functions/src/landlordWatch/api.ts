@@ -10,6 +10,7 @@ import { type Actor, actorFromBot, actorFromCallable } from "./actors";
 import { LwError, toBotError, toHttpsError } from "./errors";
 import { safeEqual } from "./keys";
 import { defaultOtpDeps } from "./otp";
+import { emailHtml, sendEmail } from "../email/brevo";
 import { htmlToPdf } from "./pdf";
 import { paystackPort, settleTranscriptPayment } from "./payments";
 import * as svc from "./service";
@@ -26,7 +27,7 @@ const SECRETS = BUNDLE_SECRETS;
 export function defaultDeps(): Deps {
   return {
     db: plotDb(),
-    otp: defaultOtpDeps(sendHpSmsChecked),
+    otp: defaultOtpDeps(sendHpSmsChecked, (to, subject, text) => sendEmail(plotDb(), { to, subject, text, kind: "otp", tag: "lw-otp", html: emailHtml(subject, text.split("\n")) })),
     now: () => new Date(),
     pdf: htmlToPdf,
     storage: {

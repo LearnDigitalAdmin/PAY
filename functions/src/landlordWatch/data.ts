@@ -13,6 +13,9 @@ export interface OwnerRef {
   ownerId: string; userId: string; propertyId: string;
   /** E.164 owner phone on the property, or null if the owner never added one. */
   ownerPhone: string | null;
+  /** Landlord email the agency recorded (abroad landlords have no Safaricom number). Codes go here first. */
+  ownerEmail: string | null;
+  landlordName: string | null;
   property: RawProperty;
 }
 
@@ -27,9 +30,14 @@ export async function resolveOwner(db: Db, ownerId: string): Promise<OwnerRef | 
   // Defence in depth: the property document must still carry this owner id.
   if (!p || p.deleted === true || p.ownerId !== ownerId) return null;
   const phone = str(p.ownerPhone);
+  const ll = (await db.collection("pmsLandlords").doc(`${userId}_${propertyId}`).get()).data();
+  const email = str(ll?.landlord?.email) ?? str(p.landlordEmail) ?? str(p.ownerEmail);
+  const okEmail = email && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email) ? email.toLowerCase() : null;
+  const okPhone = phone && /^\+254[17]\d{8}$/.test(phone) ? phone : null;
   return {
     ownerId, userId, propertyId,
-    ownerPhone: phone && /^\+254[17]\d{8}$/.test(phone) ? phone : null,
+    // Identity key for unlock/rate-limit scoping: the Kenyan phone when there is one, else "email:<address>" (abroad landlords).
+    ownerPhone: okPhone ?? (okEmail ? `email:${okEmail}` : null), ownerEmail: okEmail, landlordName: str(ll?.landlord?.name) ?? str(p.landlordName),
     property: {
       name: str(p.name) ?? "Property", address: str(p.address), maxUnits: Math.max(0, num(p.maxUnits)),
       commissionRatePct: Math.max(0, num(p.agentCommissionRate)), managedByAgency: num(p.agentCommissionRate) > 0,

@@ -56,7 +56,7 @@ const CSS = `
   .st-paid { color: #166534; font-weight: 700; } .st-partial { color: #92400e; font-weight: 700; } .st-unpaid { color: #b91c1c; font-weight: 700; } .st-no_invoice, .st-masked { color: #64748b; }
 `;
 
-export function renderTranscriptHtml(snap: Snapshot, o: { lang: Lang; requestId: string; generatedAt: Date }): string {
+export function renderTranscriptHtml(snap: Snapshot, o: { lang: Lang; requestId: string; generatedAt: Date; landlordName?: string | null }): string {
   const t = T[o.lang];
   const s = snap.summary;
   const st = s.statement;
@@ -80,7 +80,7 @@ export function renderTranscriptHtml(snap: Snapshot, o: { lang: Lang; requestId:
     <div class="meta" style="text-align:right"><div>${esc(t.generated)}: <b>${esc(gen)}</b></div><div>${esc(t.ref)}: <b>${esc(o.requestId.slice(0, 8).toUpperCase())}</b></div></div>
   </div>
   <h1>${esc(t.title)}: ${esc(monthLabel(snap.month, o.lang))}</h1>
-  <div class="meta">${esc(t.property)}: <b>${esc(snap.property.name)}</b>${snap.property.address ? ` · ${esc(snap.property.address)}` : ""} · ${esc(t.owner)}: <b>${esc(snap.ownerId)}</b></div>
+  <div class="meta">${esc(t.property)}: <b>${esc(snap.property.name)}</b>${snap.property.address ? ` · ${esc(snap.property.address)}` : ""} · ${esc(t.owner)}: <b>${esc(snap.ownerId)}</b>${o.landlordName ? ` · ${o.lang === "sw" ? "Mwenye nyumba" : "Landlord"}: <b>${esc(o.landlordName)}</b>` : ""}</div>
   <div style="margin-top:8px"><span class="badge ${st.source === "agent" ? "agent" : "est"}">${esc(st.source === "agent" ? t.agentStatement : t.estimate)}</span></div>
   ${st.source === "estimate" ? `<div class="note">${esc(t.estimateNote)}</div>` : ""}
 
