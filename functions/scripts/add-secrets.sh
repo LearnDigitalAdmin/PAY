@@ -12,6 +12,7 @@ declare -A NEW=(
   [BREVO_API_KEY]=""                              # Brevo > SMTP & API > API keys (starts with xkeysib-)
   [BREVO_SENDER_EMAIL]="" # must be on your authenticated domain
   [BREVO_SENDER_NAME]=""
+  [ADMIN_TEST_KEY]="a0006329-454b-4692-8960-62f23b467893"
   # [ANOTHER_KEY]="value"
 )
 # ===========================
