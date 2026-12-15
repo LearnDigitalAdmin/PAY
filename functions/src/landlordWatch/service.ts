@@ -135,7 +135,7 @@ export async function unlockVerifyOtp(ctx: Ctx, p: { ownerId: unknown; code: unk
   await assertAccess(ctx, ownerId);
   if (!ref.ownerPhone) throw new LwError("LW_NO_PHONE_ON_FILE", "This property has no owner phone number yet.");
   await verifyOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `unlock:${phoneKey(ref.ownerPhone)}`, code: String(p.code ?? "") }, ctx.deps.otp);
-  const until = await grantUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime(), ref.ownerEmail);
+  const until = await grantUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime());
   return { unlocked: true as const, unlockedUntil: until.toISOString(), level: maskLevelFor(ctx.actor, true) };
 }
 
