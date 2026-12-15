@@ -98,7 +98,7 @@ export async function connect(ctx: Ctx, p: { ownerId: unknown }): Promise<{ conn
   const ownerId = parseOwnerId(p.ownerId);
   const ref = await owner(ctx, ownerId);
   const connectedAt = await addConnection(ctx.deps.db, ctx.actor, ownerId);
-  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime());
+  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime(), ref.ownerEmail);
   return { connection: toConnection(ownerId, ref.property.name, ref.property.address, connectedAt, u) };
 }
 
@@ -112,7 +112,7 @@ export async function listConnections(ctx: Ctx): Promise<{ connections: Connecti
   const out = await Promise.all(Object.entries(conns).map(async ([ownerId, c]) => {
     const ref = await resolveOwner(ctx.deps.db, ownerId);
     if (!ref) return null;
-    const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime());
+    const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime(), ref.ownerEmail);
     return toConnection(ownerId, ref.property.name, ref.property.address, c.connectedAt, u);
   }));
   return { connections: out.filter((c): c is Connection => !!c).sort((a, b) => a.connectedAt.localeCompare(b.connectedAt)) };
@@ -135,7 +135,7 @@ export async function unlockVerifyOtp(ctx: Ctx, p: { ownerId: unknown; code: unk
   await assertAccess(ctx, ownerId);
   if (!ref.ownerPhone) throw new LwError("LW_NO_PHONE_ON_FILE", "This property has no owner phone number yet.");
   await verifyOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `unlock:${phoneKey(ref.ownerPhone)}`, code: String(p.code ?? "") }, ctx.deps.otp);
-  const until = await grantUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime());
+  const until = await grantUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime(), ref.ownerEmail);
   return { unlocked: true as const, unlockedUntil: until.toISOString(), level: maskLevelFor(ctx.actor, true) };
 }
 
@@ -172,7 +172,7 @@ export async function getSnapshot(ctx: Ctx, p: { ownerId: unknown; month?: unkno
   if (!isMonth(month) || month > currentMonth(now)) throw new LwError("LW_BAD_MONTH", "Choose a valid month.");
 
   const open = await openSnapshot(ctx, ref, month);
-  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, now.getTime());
+  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, now.getTime(), ref.ownerEmail);
   const level = maskLevelFor(ctx.actor, u.unlocked);
   const masked = maskSnapshot(open, level);
   const snapshot: Snapshot = {

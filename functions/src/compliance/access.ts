@@ -12,6 +12,6 @@ export async function watchPrincipal(db: Db, actor: Actor, ownerId: string, nowM
   if (!ref) throw new CrError("CR_NOT_FOUND", "No property found for that owner ID.");
   if (actor.channel === "cyber") throw new CrError("CR_NOT_ALLOWED", "Reports are not available on CYBER.");
   if (!(await readConnections(db, actor))[ownerId]) throw new CrError("CR_NOT_ALLOWED", "Connect this property first.");
-  if (!(await getUnlock(db, actor, ref.ownerPhone, nowMs)).unlocked) throw new CrError("CR_NOT_ALLOWED", "Unlock this property with your phone code first.");
+  if (!(await getUnlock(db, actor, ref.ownerPhone, nowMs, ref.ownerEmail)).unlocked) throw new CrError("CR_NOT_ALLOWED", "Unlock this property with your phone code first.");
   return { pr: { channel: "watch", actorKey: actor.key, landlordUid: ref.userId, ownerId }, propertyId: ref.propertyId };
 }

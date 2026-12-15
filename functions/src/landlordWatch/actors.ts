@@ -14,6 +14,8 @@ export interface Actor {
   channel: Channel;
   /** A phone number we can trust belongs to the caller (verified OTP login, or the WhatsApp sender). */
   phone: string | null;
+  /** A verified email (email-code login, `otp_email` claim). Lets landlords without a Kenyan number sign in and unlock. */
+  email?: string | null;
 }
 
 export function actorFromBot(phoneRaw: unknown): Actor {
@@ -29,7 +31,12 @@ export async function actorFromCallable(db: Db, req: CallableRequest<unknown>, h
   const isAgent = (await db.collection("agents").doc(uid).get()).exists;
   if (hint === "cyber" && !isAgent) throw new LwError("LW_NOT_ALLOWED", "This account cannot use CYBER lookups.");
   const otpPhone = req.auth.token?.otp_phone;
-  return { key: `u_${uid}`, channel: isAgent ? "cyber" : "pms", phone: !isAgent && typeof otpPhone === "string" && KE_MOBILE.test(otpPhone) ? otpPhone : null };
+  const otpEmail = req.auth.token?.otp_email;
+  return {
+    key: `u_${uid}`, channel: isAgent ? "cyber" : "pms",
+    phone: !isAgent && typeof otpPhone === "string" && KE_MOBILE.test(otpPhone) ? otpPhone : null,
+    email: !isAgent && typeof otpEmail === "string" && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(otpEmail) ? otpEmail.toLowerCase() : null,
+  };
 }
 
 // ---------------- unlock ----------------
@@ -38,9 +45,9 @@ export interface UnlockState { unlocked: boolean; until: Date | null; reason: "l
 export const phoneKey = (ownerPhone: string): string => lwHmac("phone", ownerPhone).slice(0, 24);
 
 /** Unlock is per owner PHONE, so one OTP covers every property that shares it. */
-export async function getUnlock(db: Db, actor: Actor, ownerPhone: string | null, nowMs = Date.now()): Promise<UnlockState> {
+export async function getUnlock(db: Db, actor: Actor, ownerPhone: string | null, nowMs = Date.now(), ownerEmail: string | null = null): Promise<UnlockState> {
   if (!ownerPhone) return { unlocked: false, until: null, reason: "locked" };
-  if (actor.channel !== "cyber" && actor.phone === ownerPhone) return { unlocked: true, until: null, reason: "auth_phone_match" };
+  if (actor.channel !== "cyber" && ((actor.phone && actor.phone === ownerPhone) || (actor.email && ownerEmail && actor.email === ownerEmail.toLowerCase()))) return { unlocked: true, until: null, reason: "auth_phone_match" };
   const d = (await db.collection("lwUnlocks").doc(`${actor.key}_${phoneKey(ownerPhone)}`).get()).data();
   const until = d?.until?.toDate?.() as Date | undefined;
   if (until && until.getTime() > nowMs) return { unlocked: true, until, reason: "otp" };

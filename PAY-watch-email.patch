@@ -1,0 +1,210 @@
+diff --git a/functions/src/auth/otp.ts b/functions/src/auth/otp.ts
+index 13cf61e..b53d88c 100644
+--- a/functions/src/auth/otp.ts
++++ b/functions/src/auth/otp.ts
+@@ -24,6 +24,7 @@ import { sendHpSmsChecked } from "../mychama/sms";
+ import { sendHpSms } from "../hpSms";
+ import { BUNDLE_SECRETS } from "../secretsBundle";
+ import { checkSafaricomPhone } from "../phone/safaricom";
++import { emailHtml, isEmail, sendEmail } from "../email/brevo";
+ 
+ const OTP_SECRETS = BUNDLE_SECRETS;
+ 
+@@ -191,3 +192,106 @@ export const verifyLoginOtp = onCall(
+     return { token };
+   }
+ );
++
++// ------------------------------------------------------------------------------------------------------------- email code login
++// Same rules as the phone flow, but the code goes by email (Brevo) — for landlords with no Kenyan number (abroad) or who
++// prefer email. The custom token carries `otp_email` (signed proof of the verified address). Reuses the Auth user that
++// already owns this email, otherwise creates one.
++function cleanEmail(raw: unknown): string {
++  const e = String(raw ?? "").trim().toLowerCase();
++  if (!isEmail(e)) throw new HttpsError("invalid-argument", "Enter a valid email address.");
++  return e;
++}
++
++export const sendLoginEmailOtp = onCall(
++  { region: REGION, cors: true, maxInstances: 20, secrets: OTP_SECRETS },
++  async (req): Promise<SendOtpResponse> => {
++    const email = cleanEmail(req.data?.email);
++    const db = plotDb();
++    const now = Date.now();
++    const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
++
++    const chRef = db.collection(COLLECTION).doc(`em_${hmac("em", email)}`);
++    const ipRef = db.collection(COLLECTION).doc(`ipem_${hmac("ip", callerIp(req)).slice(0, 32)}_${Math.floor(now / HOUR_MS)}`);
++    const dayRef = db.collection(COLLECTION).doc(`dayem_${new Date(now).toISOString().slice(0, 10)}`);
++
++    await db.runTransaction(async (tx) => {
++      const [ch, ip, day] = await Promise.all([tx.get(chRef), tx.get(ipRef), tx.get(dayRef)]);
++      const c = ch.data() || {};
++      const wait = Math.ceil(((c.lastSentAt || 0) + RESEND_COOLDOWN_MS - now) / 1000);
++      if (wait > 0) throw new HttpsError("resource-exhausted", `Please wait ${wait}s before requesting another code.`);
++      const windowFresh = now - (c.windowStart || 0) < HOUR_MS;
++      const windowCount = windowFresh ? (c.windowCount || 0) : 0;
++      if (windowCount >= MAX_SENDS_PER_PHONE_PER_HOUR) throw new HttpsError("resource-exhausted", "Too many codes requested for this email. Please try again in an hour.");
++      if ((ip.data()?.count || 0) >= MAX_SENDS_PER_IP_PER_HOUR) throw new HttpsError("resource-exhausted", "Too many requests. Please try again later.");
++      if ((day.data()?.count || 0) >= 250) throw new HttpsError("unavailable", "Verification is temporarily unavailable. Please try again later.");
++      tx.set(chRef, { codeHash: hmac("otp", `${email}:${code}`), expiresAt: now + OTP_TTL_MS, attempts: 0, lastSentAt: now, windowStart: windowFresh ? c.windowStart : now, windowCount: windowCount + 1 });
++      tx.set(ipRef, { count: admin.firestore.FieldValue.increment(1), expireAt: new Date(now + 2 * HOUR_MS) }, { merge: true });
++      tx.set(dayRef, { count: admin.firestore.FieldValue.increment(1) }, { merge: true });
++    });
++
++    const subject = "Your Samuhia verification code";
++    const text = `Your Samuhia verification code is ${code}. It expires in 5 minutes. Never share this code with anyone.`;
++    const sent = await sendEmail(db, { to: email, subject, text, html: emailHtml(subject, [text]), kind: "otp", tag: "login-otp" });
++    if (!sent) {
++      await chRef.set({ codeHash: null, lastSentAt: 0 }, { merge: true });
++      throw new HttpsError("unavailable", "We could not send the email right now. Please try again in a moment.");
++    }
++    return { ok: true, expiresInSec: OTP_TTL_MS / 1000, resendInSec: RESEND_COOLDOWN_MS / 1000 };
++  }
++);
++
++export const verifyLoginEmailOtp = onCall(
++  { region: REGION, cors: true, maxInstances: 20, secrets: OTP_SECRETS },
++  async (req): Promise<VerifyOtpResponse> => {
++    const email = cleanEmail(req.data?.email);
++    const code = String(req.data?.code ?? "").replace(/\D/g, "");
++    if (code.length !== 6) throw new HttpsError("invalid-argument", "Enter the 6-digit code.");
++
++    const db = plotDb();
++    const now = Date.now();
++    const chRef = db.collection(COLLECTION).doc(`em_${hmac("em", email)}`);
++
++    const check: Check = await db.runTransaction(async (tx) => {
++      const c = (await tx.get(chRef)).data();
++      if (!c || !c.codeHash) return { ok: false, reason: "none" } as Check;
++      if (c.expiresAt < now) { tx.update(chRef, { codeHash: null }); return { ok: false, reason: "expired" } as Check; }
++      if (c.attempts >= MAX_VERIFY_ATTEMPTS) { tx.update(chRef, { codeHash: null }); return { ok: false, reason: "locked" } as Check; }
++      const given = Buffer.from(hmac("otp", `${email}:${code}`), "hex");
++      const stored = Buffer.from(String(c.codeHash), "hex");
++      if (given.length === stored.length && crypto.timingSafeEqual(given, stored)) {
++        tx.update(chRef, { codeHash: null, attempts: 0 });
++        return { ok: true } as Check;
++      }
++      const attempts = c.attempts + 1;
++      tx.update(chRef, { attempts, ...(attempts >= MAX_VERIFY_ATTEMPTS ? { codeHash: null } : {}) });
++      return { ok: false, reason: attempts >= MAX_VERIFY_ATTEMPTS ? "locked" : "wrong", left: MAX_VERIFY_ATTEMPTS - attempts } as Check;
++    });
++
++    if (!check.ok) {
++      switch (check.reason) {
++        case "wrong": throw new HttpsError("permission-denied", `Incorrect code. ${check.left} attempt${check.left === 1 ? "" : "s"} left.`);
++        case "locked": throw new HttpsError("permission-denied", "Too many incorrect attempts. Please request a new code.");
++        case "expired": throw new HttpsError("deadline-exceeded", "That code has expired. Please request a new one.");
++        default: throw new HttpsError("failed-precondition", "No active code for this email. Please request a new one.");
++      }
++    }
++
++    const authAdmin = admin.auth();
++    let user: admin.auth.UserRecord;
++    try {
++      user = await authAdmin.getUserByEmail(email);
++    } catch (e) {
++      if ((e as { code?: string }).code !== "auth/user-not-found") throw e;
++      try {
++        user = await authAdmin.createUser({ email, emailVerified: true });
++      } catch (e2) {
++        if ((e2 as { code?: string }).code !== "auth/email-already-exists") throw e2;
++        user = await authAdmin.getUserByEmail(email);
++      }
++    }
++    if (user.disabled) throw new HttpsError("permission-denied", "This account has been disabled. Please contact support.");
++    const token = await authAdmin.createCustomToken(user.uid, { otp_email: email });
++    return { token };
++  }
++);
+diff --git a/functions/src/compliance/access.ts b/functions/src/compliance/access.ts
+index 81ce4ed..90f04f1 100644
+--- a/functions/src/compliance/access.ts
++++ b/functions/src/compliance/access.ts
+@@ -12,6 +12,6 @@ export async function watchPrincipal(db: Db, actor: Actor, ownerId: string, nowM
+   if (!ref) throw new CrError("CR_NOT_FOUND", "No property found for that owner ID.");
+   if (actor.channel === "cyber") throw new CrError("CR_NOT_ALLOWED", "Reports are not available on CYBER.");
+   if (!(await readConnections(db, actor))[ownerId]) throw new CrError("CR_NOT_ALLOWED", "Connect this property first.");
+-  if (!(await getUnlock(db, actor, ref.ownerPhone, nowMs)).unlocked) throw new CrError("CR_NOT_ALLOWED", "Unlock this property with your phone code first.");
++  if (!(await getUnlock(db, actor, ref.ownerPhone, nowMs, ref.ownerEmail)).unlocked) throw new CrError("CR_NOT_ALLOWED", "Unlock this property with your phone code first.");
+   return { pr: { channel: "watch", actorKey: actor.key, landlordUid: ref.userId, ownerId }, propertyId: ref.propertyId };
+ }
+diff --git a/functions/src/landlordWatch/actors.ts b/functions/src/landlordWatch/actors.ts
+index 6850a42..f8cb0c3 100644
+--- a/functions/src/landlordWatch/actors.ts
++++ b/functions/src/landlordWatch/actors.ts
+@@ -14,6 +14,8 @@ export interface Actor {
+   channel: Channel;
+   /** A phone number we can trust belongs to the caller (verified OTP login, or the WhatsApp sender). */
+   phone: string | null;
++  /** A verified email (email-code login, `otp_email` claim). Lets landlords without a Kenyan number sign in and unlock. */
++  email?: string | null;
+ }
+ 
+ export function actorFromBot(phoneRaw: unknown): Actor {
+@@ -29,7 +31,12 @@ export async function actorFromCallable(db: Db, req: CallableRequest<unknown>, h
+   const isAgent = (await db.collection("agents").doc(uid).get()).exists;
+   if (hint === "cyber" && !isAgent) throw new LwError("LW_NOT_ALLOWED", "This account cannot use CYBER lookups.");
+   const otpPhone = req.auth.token?.otp_phone;
+-  return { key: `u_${uid}`, channel: isAgent ? "cyber" : "pms", phone: !isAgent && typeof otpPhone === "string" && KE_MOBILE.test(otpPhone) ? otpPhone : null };
++  const otpEmail = req.auth.token?.otp_email;
++  return {
++    key: `u_${uid}`, channel: isAgent ? "cyber" : "pms",
++    phone: !isAgent && typeof otpPhone === "string" && KE_MOBILE.test(otpPhone) ? otpPhone : null,
++    email: !isAgent && typeof otpEmail === "string" && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(otpEmail) ? otpEmail.toLowerCase() : null,
++  };
+ }
+ 
+ // ---------------- unlock ----------------
+@@ -38,9 +45,9 @@ export interface UnlockState { unlocked: boolean; until: Date | null; reason: "l
+ export const phoneKey = (ownerPhone: string): string => lwHmac("phone", ownerPhone).slice(0, 24);
+ 
+ /** Unlock is per owner PHONE, so one OTP covers every property that shares it. */
+-export async function getUnlock(db: Db, actor: Actor, ownerPhone: string | null, nowMs = Date.now()): Promise<UnlockState> {
++export async function getUnlock(db: Db, actor: Actor, ownerPhone: string | null, nowMs = Date.now(), ownerEmail: string | null = null): Promise<UnlockState> {
+   if (!ownerPhone) return { unlocked: false, until: null, reason: "locked" };
+-  if (actor.channel !== "cyber" && actor.phone === ownerPhone) return { unlocked: true, until: null, reason: "auth_phone_match" };
++  if (actor.channel !== "cyber" && ((actor.phone && actor.phone === ownerPhone) || (actor.email && ownerEmail && actor.email === ownerEmail.toLowerCase()))) return { unlocked: true, until: null, reason: "auth_phone_match" };
+   const d = (await db.collection("lwUnlocks").doc(`${actor.key}_${phoneKey(ownerPhone)}`).get()).data();
+   const until = d?.until?.toDate?.() as Date | undefined;
+   if (until && until.getTime() > nowMs) return { unlocked: true, until, reason: "otp" };
+diff --git a/functions/src/landlordWatch/service.ts b/functions/src/landlordWatch/service.ts
+index 14ed5b1..87fa3e4 100644
+--- a/functions/src/landlordWatch/service.ts
++++ b/functions/src/landlordWatch/service.ts
+@@ -98,7 +98,7 @@ export async function connect(ctx: Ctx, p: { ownerId: unknown }): Promise<{ conn
+   const ownerId = parseOwnerId(p.ownerId);
+   const ref = await owner(ctx, ownerId);
+   const connectedAt = await addConnection(ctx.deps.db, ctx.actor, ownerId);
+-  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime());
++  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime(), ref.ownerEmail);
+   return { connection: toConnection(ownerId, ref.property.name, ref.property.address, connectedAt, u) };
+ }
+ 
+@@ -112,7 +112,7 @@ export async function listConnections(ctx: Ctx): Promise<{ connections: Connecti
+   const out = await Promise.all(Object.entries(conns).map(async ([ownerId, c]) => {
+     const ref = await resolveOwner(ctx.deps.db, ownerId);
+     if (!ref) return null;
+-    const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime());
++    const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime(), ref.ownerEmail);
+     return toConnection(ownerId, ref.property.name, ref.property.address, c.connectedAt, u);
+   }));
+   return { connections: out.filter((c): c is Connection => !!c).sort((a, b) => a.connectedAt.localeCompare(b.connectedAt)) };
+@@ -135,7 +135,7 @@ export async function unlockVerifyOtp(ctx: Ctx, p: { ownerId: unknown; code: unk
+   await assertAccess(ctx, ownerId);
+   if (!ref.ownerPhone) throw new LwError("LW_NO_PHONE_ON_FILE", "This property has no owner phone number yet.");
+   await verifyOtp(ctx.deps.db, { actorKey: ctx.actor.key, scope: `unlock:${phoneKey(ref.ownerPhone)}`, code: String(p.code ?? "") }, ctx.deps.otp);
+-  const until = await grantUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime());
++  const until = await grantUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, ctx.deps.now().getTime(), ref.ownerEmail);
+   return { unlocked: true as const, unlockedUntil: until.toISOString(), level: maskLevelFor(ctx.actor, true) };
+ }
+ 
+@@ -172,7 +172,7 @@ export async function getSnapshot(ctx: Ctx, p: { ownerId: unknown; month?: unkno
+   if (!isMonth(month) || month > currentMonth(now)) throw new LwError("LW_BAD_MONTH", "Choose a valid month.");
+ 
+   const open = await openSnapshot(ctx, ref, month);
+-  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, now.getTime());
++  const u = await getUnlock(ctx.deps.db, ctx.actor, ref.ownerPhone, now.getTime(), ref.ownerEmail);
+   const level = maskLevelFor(ctx.actor, u.unlocked);
+   const masked = maskSnapshot(open, level);
+   const snapshot: Snapshot = {
