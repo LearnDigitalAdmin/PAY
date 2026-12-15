@@ -49,6 +49,15 @@ const dateStr = (v: unknown, f: string): string => { const s = String(v ?? ""); 
 const newCode = (): string => Array.from({ length: 7 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
 
 interface Clause { id: string; title: string; text: string; enabled: boolean; custom?: boolean }
+/** Unit condition report (Schedule 1 of the agreement): checklist rows + meters + keys, all length-limited. */
+function cleanCondition(v: unknown): Record<string, unknown> | null {
+  if (!v || typeof v !== "object") return null; const c = v as Record<string, any>;
+  const items = (Array.isArray(c.items) ? c.items : []).slice(0, 80).map((i: Record<string, unknown>) => ({
+    area: String(i?.area ?? "").slice(0, 60), item: String(i?.item ?? "").slice(0, 80), notes: String(i?.notes ?? "").slice(0, 200),
+    condition: ["good", "fair", "poor", "na"].includes(String(i?.condition)) ? String(i.condition) : "",
+  }));
+  return { items, waterMeter: String(c.waterMeter ?? "").slice(0, 30), powerMeter: String(c.powerMeter ?? "").slice(0, 30), keys: Math.min(50, Math.max(0, Number(c.keys) || 0)), notes: String(c.notes ?? "").slice(0, 600), recordedAt: /^\d{4}-\d{2}-\d{2}$/.test(String(c.recordedAt)) ? String(c.recordedAt) : null };
+}
 function cleanClauses(v: unknown): Clause[] {
   if (!Array.isArray(v) || v.length > 60) throw new HttpsError("invalid-argument", "clauses: up to 60 items.");
   return v.map((c: any, i) => ({ id: String(c?.id ?? `c${i}`).slice(0, 40), title: str(String(c?.title ?? ""), "clause title", 120), text: String(c?.text ?? "").slice(0, 4000), enabled: c?.enabled !== false, ...(c?.custom ? { custom: true } : {}) }));
@@ -115,7 +124,7 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
         landlordName: String(x.landlordName ?? "").slice(0, 120), landlordPhone: String(x.landlordPhone ?? "").slice(0, 20),
         propertyName: String(x.propertyName ?? "").slice(0, 120), premises: String(x.premises ?? "").slice(0, 300),
         startDate, endDate, rent: money(x.rent), deposit: money(x.deposit ?? 0), dueDay: Math.min(28, Math.max(1, Number(x.dueDay) || 5)), noticeDays: Math.min(180, Math.max(0, Number(x.noticeDays) || 30)),
-        clauses: cleanClauses(x.clauses), updatedAt: at,
+        clauses: cleanClauses(x.clauses), condition: cleanCondition(x.condition), updatedAt: at,
       };
       let id = String(x.id ?? "");
       if (id) {

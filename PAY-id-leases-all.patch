@@ -1,0 +1,74 @@
+diff --git a/functions/src/pmsMultiUser/leases.ts b/functions/src/pmsMultiUser/leases.ts
+index 4c61d64..3d7508f 100644
+--- a/functions/src/pmsMultiUser/leases.ts
++++ b/functions/src/pmsMultiUser/leases.ts
+@@ -19,20 +19,23 @@ const COLLECTION: Record<IdKind, string> = { property: "properties", unit: "unit
+ const MAX_BLOCK = 500;
+ 
+ /** Inside a caller's transaction (used by the delegate so a created record and its id commit together). */
+-export async function reserveIds(t: admin.firestore.Transaction, db: admin.firestore.Firestore, rootId: string, kind: IdKind, count: number): Promise<{ from: number; to: number; write: () => void }> {
++export async function reserveIds(t: admin.firestore.Transaction, db: admin.firestore.Firestore, rootId: string, kind: IdKind, count: number, floor?: number): Promise<{ from: number; to: number; write: () => void }> {
+   const ref = db.doc(`users/${rootId}/idCounters/${kind}`);
+   const snap = await t.get(ref);
+   const next = Number.isSafeInteger(snap.data()?.next) ? (snap.data()!.next as number) : RANGE_START[kind];
+-  const from = Math.max(next, RANGE_START[kind]);
++  const from = Math.max(next, RANGE_START[kind], Number.isSafeInteger(floor) ? (floor as number) : 0);
+   const to = from + count - 1;
+   return { from, to, write: () => t.set(ref, { next: to + 1 }, { merge: true }) };
+ }
+ 
+-export async function leaseIds(db: admin.firestore.Firestore, rootId: string, kind: IdKind, count: number | undefined, holderUid: string, deviceId?: string): Promise<{ from: number; to: number }> {
++export async function leaseIds(db: admin.firestore.Firestore, rootId: string, kind: IdKind, count: number | undefined, holderUid: string, deviceId?: string, floor?: number): Promise<{ from: number; to: number }> {
+   const size = Math.min(Math.max(Math.floor(count ?? BLOCK_SIZE[kind]), 1), MAX_BLOCK);
+   const leaseRef = db.collection(`users/${rootId}/idLeases`).doc();
++  // Accounts that never ran initCounters (every single-user account): seed the counter above the highest id already in the
++  // cloud (soft-deleted docs included) so a first block can never overlap existing records.
++  if (!(await db.doc(`users/${rootId}/idCounters/${kind}`).get()).exists) await raiseCounter(db, rootId, kind);
+   return db.runTransaction(async (t) => {
+-    const r = await reserveIds(t, db, rootId, kind, size);
++    const r = await reserveIds(t, db, rootId, kind, size, floor);
+     r.write();
+     t.set(leaseRef, { kind, from: r.from, to: r.to, holderUid, deviceId: deviceId ?? null, at: new Date().toISOString() });
+     return { from: r.from, to: r.to };
+@@ -50,7 +53,10 @@ export const pmsLeaseIds = onCall({ region: REGION, memory: "256MiB", timeoutSec
+     if (!canLease(a, kind)) throw new HttpsError("permission-denied", "forbidden-role");
+     const count = (req.data as { count?: unknown }).count;
+     const deviceId = typeof (req.data as any)?.deviceId === "string" ? (req.data as any).deviceId : undefined;
+-    return leaseIds(db, a.rootId, kind, typeof count === "number" ? count : undefined, a.uid, deviceId);
++    // floor: the device's highest id not yet in the cloud (offline-created legacy rows), so a first block never overlaps them. Capped to sane ranges.
++    const rawFloor = Number((req.data as any)?.floor); const cap = kind === "property" ? 11_109 : kind === "invoice" ? 999_999_999 : 0;
++    const floor = cap && Number.isSafeInteger(rawFloor) && rawFloor > 0 && rawFloor <= cap ? rawFloor + 1 : undefined;
++    return leaseIds(db, a.rootId, kind, typeof count === "number" ? count : undefined, a.uid, deviceId, floor);
+   });
+ 
+ /** Highest numeric document id of a kind under users/{rootId} (units live under each property: users/{root}/properties/{p}/units). */
+@@ -73,18 +79,19 @@ async function maxCloudId(db: admin.firestore.Firestore, rootId: string, kind: I
+ }
+ 
+ /** Idempotent: a counter is only ever raised, never lowered, so re-running (or running after devices leased) is safe. */
++async function raiseCounter(db: admin.firestore.Firestore, rootId: string, kind: IdKind): Promise<number> {
++  const wanted = Math.max((await maxCloudId(db, rootId, kind)) + 1, RANGE_START[kind]);
++  const ref = db.doc(`users/${rootId}/idCounters/${kind}`);
++  return db.runTransaction(async (t) => {
++    const cur = (await t.get(ref)).data()?.next;
++    const next = Number.isSafeInteger(cur) ? Math.max(cur as number, wanted) : wanted;
++    if (next !== cur) t.set(ref, { next }, { merge: true });
++    return next;
++  });
++}
+ export async function initCounters(db: admin.firestore.Firestore, rootId: string): Promise<Record<IdKind, number>> {
+   const out = {} as Record<IdKind, number>;
+-  for (const kind of KINDS) {
+-    const wanted = Math.max((await maxCloudId(db, rootId, kind)) + 1, RANGE_START[kind]);
+-    const ref = db.doc(`users/${rootId}/idCounters/${kind}`);
+-    out[kind] = await db.runTransaction(async (t) => {
+-      const cur = (await t.get(ref)).data()?.next;
+-      const next = Number.isSafeInteger(cur) ? Math.max(cur as number, wanted) : wanted;
+-      if (next !== cur) t.set(ref, { next }, { merge: true });
+-      return next;
+-    });
+-  }
++  for (const kind of KINDS) out[kind] = await raiseCounter(db, rootId, kind);
+   return out;
+ }
+ 

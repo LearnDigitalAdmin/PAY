@@ -17,7 +17,7 @@ import { getOrCreateFlatSplit, type FlatSub } from "./split";
 import { writeDeskAudit } from "./events";
 import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "./paystack";
 import type { DeskCommission } from "./types";
-import { planLandlordSplit } from "../landlordMgmt";
+import { landlordDealFeeShare, planLandlordSplit } from "../landlordMgmt";
 import { resolveSettlementAccount, type SettlementAccount } from "../pmsMultiUser/settlement";
 
 export interface RentChargeInput {
@@ -54,7 +54,11 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
   if (!landlordDoc.exists) throw new HttpsError("not-found", "Agent not found in database");
   const landlord = landlordDoc.data() as { paymentInfo?: { accountId?: string }; tier?: string; landlordCode?: string; customPlatformPct?: number };
   // Multi-user: the property's office may settle to its OWN Paystack account (office `own`), otherwise to the account root.
-  const invoiceProperty = (await db.doc(`users/${agentId}/invoices/${invoiceId}`).get()).data()?.propertyId ?? null;
+  const inv = (await db.doc(`users/${agentId}/invoices/${invoiceId}`).get()).data();
+  const invoiceProperty = inv?.propertyId ?? null;
+  // Rent is settled first, then bills: only the rent part of this payment can earn commission or carry deductions.
+  const rentDueMinor = Math.round((Number(inv?.rentAmount) || 0) * 100), paidMinor = Math.round((Number(inv?.amountPaid) || 0) * 100);
+  const baseMinor = rentDueMinor > 0 ? Math.max(0, Math.min(rentMinor, rentDueMinor - paidMinor)) : rentMinor;
   let settlement: SettlementAccount;
   try { settlement = await resolveSettlementAccount(db, agentId, invoiceProperty, landlord as Record<string, any>); }
   catch { throw new HttpsError("failed-precondition", "Agent has not set up payment account. Please configure payment details first."); }
@@ -75,11 +79,13 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
   }
 
   const cfg = await getDeskConfig();
-  const fees = rentFees(rentMinor, landlord.tier, landlord.customPlatformPct);   // the platform cut follows the landlord's plan
+  // Property under a landlord management agreement: tenant pays only the invoice amount, the agency covers all Paystack costs.
+  const dealShare = await landlordDealFeeShare(db, agentId, invoiceProperty);   // null = not under a landlord agreement
+  const fees = rentFees(rentMinor, landlord.tier, landlord.customPlatformPct, dealShare ?? undefined);   // the platform cut follows the landlord's plan
   // An owning desk earns rentDeskSharePct of the (plan-based) convenience fee (a flat amount, paid out by the split).
   const agentMinor = ownerDesk ? Math.floor((fees.convenienceMinor * toBps(cfg.rentDeskSharePct)) / 10000) : 0;
   // Landlord management (agency): commission + pre-agreed deductions are cut first; in direct-pay mode the landlord's net share is split straight to the landlord's own subaccount.
-  const lm = await planLandlordSplit(db, agentId, invoiceProperty, rentMinor, fees.netPayoutMinor);
+  const lm = await planLandlordSplit(db, agentId, invoiceProperty, rentMinor, fees.netPayoutMinor, { baseMinor, rentSettlement: String(inv?.rentSettlement ?? "") });
   const subs: FlatSub[] = lm?.direct && lm.landlordSub && lm.landlordMinor > 0
     ? [{ subaccount: lm.landlordSub, amountMinor: lm.landlordMinor }, { subaccount: landlordSub, amountMinor: lm.agencyMinor }]
     : [{ subaccount: landlordSub, amountMinor: fees.netPayoutMinor }];
@@ -145,6 +151,7 @@ export async function initiateRentCharge(input: RentChargeInput): Promise<RentCh
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   };
   if (deskCommission) txnDoc.deskCommission = deskCommission;
+  if (dealShare !== null) txnDoc.tenantSharePct = dealShare;   // landlord agreement: share of the 1.5% the tenant pays (0 = agency bears it all)
   if (lm) txnDoc.landlordPlan = { ...lm, propertyId: String(invoiceProperty) };
   if (input.desk) { txnDoc.deskBatchId = input.desk.batchId; txnDoc.deskAgentId = input.desk.agentId; }
   await db.collection("transactions").doc(tx.reference).set(txnDoc);

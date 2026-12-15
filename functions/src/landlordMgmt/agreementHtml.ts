@@ -5,9 +5,9 @@ export interface AgreementInput {
   ref: string; date: string; brand: Brand; agency: { name: string; phone?: string; email?: string; address?: string };
   landlord: { name: string; phone: string; email?: string; idNo?: string; kraPin?: string; address?: string };
   property: { id: string | number; pid?: string; name: string; address?: string; units?: number };
-  mode: "direct" | "legacy"; commissionPct: number; startDate: string; termMonths: number; noticeDays: number;
+  mode: "direct" | "legacy"; selfPaid?: boolean; feeSplit?: { tenantPct: number; agencyPct: number }; commissionPct: number; startDate: string; termMonths: number; noticeDays: number;
   payout: { channel: string; accountMasked: string; accountName?: string };
-  settlement: { collectByDay: number; settleWithinDays?: number; settleOnDay?: number };
+  settlement: { collectByDay: number; settleWithinDays?: number; settleOnDay?: number; cycle?: { firstDay: number; finalDay: number } };
   deductions: { label: string; totalMinor: number }[]; extraTerms?: string;
   /** Plot Yangu logo (data: URI) used in the letterhead when the agency has no logo of its own. */
   defaultLogo?: string;
@@ -21,7 +21,7 @@ export function agreementHtml(a: AgreementInput): string {
   const accent = /^#[0-9a-f]{6}$/i.test(a.brand.accent || "") ? (a.brand.accent as string) : "#1f3a5f";
   const who = a.agency.name, ll = a.landlord.name, pr = a.property.name;
   const s = a.settlement;
-  const settleTxt = s.settleOnDay ? `on or before the ${ord(s.settleOnDay)} day of each month` : `within ${s.settleWithinDays ?? 3} (${s.settleWithinDays ?? 3}) days after the Rent is received`;
+  const settleTxt = s.cycle ? `on the ${ord(s.cycle.firstDay)} day of the month if no Tenant of the Property is in arrears, and otherwise on the ${ord(s.cycle.finalDay)} day of the month, when the Agent remits all Rent collected up to that date (the Landlord's share, after the Commission and Agreed Deductions)` : s.settleOnDay ? `on or before the ${ord(s.settleOnDay)} day of each month` : `within ${s.settleWithinDays ?? 3} (${s.settleWithinDays ?? 3}) days after the Rent is received`;
   const dedRows = a.deductions.length
     ? a.deductions.map((d, i) => `<tr><td>${i + 1}</td><td>${esc(d.label)}</td><td>${kes(d.totalMinor)}</td></tr>`).join("")
     : `<tr><td colspan="3">None at the date of this Agreement.</td></tr>`;
@@ -44,11 +44,11 @@ export function agreementHtml(a: AgreementInput): string {
       `Tenants are required to pay Rent on or before day ${s.collectByDay} of each month (the <b>"Collection Date"</b>). Rent shall be collected only through the Platform's approved channels. The Agent shall not accept cash, and shall not direct Tenants to pay into any personal account.`,
       `The Landlord may, by written notice of at least thirty (30) days, ask to change between Direct Payment Mode and Agency Collection Mode. The change takes effect from the next full rent month after the Agent confirms in writing. Rent already collected remains governed by the mode in force when it was paid.`]],
     ["Landlord Settlement Account", [
-      `The Landlord's Settlement Account is the ${esc(a.payout.channel)} account <b>${esc(a.payout.accountMasked)}</b>${a.payout.accountName ? ` in the name of ${esc(a.payout.accountName)}` : ""}. Payouts are made through the payment provider's transfer service; paybill and till-with-account-reference payouts are not used.`,
+      `The Landlord's Settlement Account is the ${esc(a.payout.channel)} account <b>${esc(a.payout.accountMasked)}</b>${a.payout.accountName ? ` in the name of ${esc(a.payout.accountName)}` : ""}. ${a.selfPaid ? "The Agent pays the Landlord from its own account by transfer to this account; paybill payouts are not used." : "Payouts are made through the payment provider's transfer service; paybill and till-with-account-reference payouts are not used."}`,
       `The Landlord warrants that the account is the Landlord's own (or that of a person the Landlord has authorised in writing). To change the account, the Landlord shall give the Agent a signed written request and confirm it by a one-time code sent to the Landlord's registered phone. A change takes effect after verification and is not retroactive. The Agent is not liable for payment made to the account on record before a change is verified.`]],
     ["Commission and Fees", [
-      `The Agent's Commission is <b>${a.commissionPct}%</b> of Rent actually collected, calculated on each payment when it is received. No commission is payable on uncollected Rent or on refundable deposits.`,
-      `The Agent bears its own office costs, staff costs and the cost of collecting Rent through the Platform (including payment provider and platform fees), out of the Commission. These costs shall not be deducted from the Landlord's share of Rent unless the Landlord agrees in writing.`,
+      `The Agent's Commission is <b>${a.commissionPct}%</b> of the base rent actually collected, calculated on each payment when it is received. Commission is never charged on bills or other charges collected with the Rent (water, electricity, garbage and similar): those are passed through untouched, in full, though the Agent bears the cost of moving them. No commission is payable on uncollected Rent or on refundable deposits.`,
+      `The Agent bears its own office costs, staff costs and the full cost of collecting Rent through the Platform (the payment provider's charges, currently about 1.5% of each payment, and any platform fee), out of the Commission. ${a.feeSplit && a.feeSplit.tenantPct > 0 ? `The payment cost of 1.5% is shared: Tenants pay ${a.feeSplit.tenantPct}% on top of the invoiced amount and the Agent bears ${a.feeSplit.agencyPct}%.` : "Tenants pay only the invoiced amount: no collection fee is added to a Tenant's payment."} None of it is deducted from the Landlord's share. These costs shall not be deducted from the Landlord's share of Rent unless the Landlord agrees in writing.`,
       `Any extra fee (for example a letting fee for a new Tenant or a fee for supervising major works) applies only if listed in Schedule B or approved by the Landlord in writing beforehand.`]],
     ["Agreed Deductions and Carry-Over", [
       `The Agent may deduct from Rent only: (a) the Commission; (b) the Agreed Deductions in Schedule B or approved later; and (c) amounts the law requires to be withheld. The Agent shall give the Landlord written (SMS or in-Platform) notice, with the amount and the reason, before any new Agreed Deduction is first applied, and shall attach the supporting invoice or receipt on request.`,
@@ -116,7 +116,7 @@ table{width:100%;border-collapse:collapse;margin:6px 0;font:9.5pt Arial,sans-ser
 <tr><th>Term / notice</th><td>${fmtD(a.startDate)} &middot; ${a.termMonths} months &middot; ${a.noticeDays} days' notice</td></tr>
 <tr><th>Payment mode</th><td>${direct ? "Direct payment (split at payment, Landlord settled directly)" : "Agency collection (Agent collects, then remits)"}</td></tr>
 <tr><th>Rent collection date</th><td>Day ${s.collectByDay} of each month</td></tr>
-<tr><th>Settlement to Landlord</th><td>${direct ? "At payment, through the payment provider (about 2 business days)" : settleTxt}</td></tr>
+<tr><th>Settlement to Landlord</th><td>${direct ? "At payment, through the payment provider (about 2 business days)" : esc(settleTxt)}</td></tr>
 <tr><th>Commission</th><td>${a.commissionPct}% of Rent collected</td></tr>
 <tr><th>Settlement account</th><td>${esc(a.payout.channel)} ${esc(a.payout.accountMasked)}${a.payout.accountName ? ` (${esc(a.payout.accountName)})` : ""}</td></tr>
 <tr><th>Notifications</th><td>SMS to ${esc(a.landlord.phone)} and Landlord Watch</td></tr></table>

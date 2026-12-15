@@ -13,7 +13,7 @@ const email = arg("email", "sales@samuhia.co.ke").toLowerCase(), tokens = Number
   }
   if (!snap || !snap.exists) throw new Error(`No users/ document for ${email}. Sign up once with that email first, then re-run.`);
   const patch = {
-    internal: true, accountType: "agency", tier: "custom", customPlatformPct: 0.15, tokens,
+    internal: true, accountType: "agency", tier: "custom", customPlatformPct: 0, tokens,
     entitlements: { maxStaff: 1000, maxOffices: 1000, maxAgents: 1000, maxAccountants: 1000 },
     subscriptionExpiry: admin.firestore.Timestamp.fromDate(new Date("2099-12-31T00:00:00Z")), updatedAt: new Date().toISOString(),
   };

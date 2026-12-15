@@ -77,11 +77,17 @@ export interface RentFees {
 }
 
 /** `tier` = the account holder's plan. Pass it on every real charge; omitted (tests, tools) means the enterprise 0.15%. */
-export function rentFees(rentMinor: number, tier?: unknown, customPct?: unknown): RentFees {
+/**
+ * `tenantSharePct` is set only for a property under a landlord management agreement. 0 = the tenant pays ONLY the invoice amount and the account
+ * holder (the agency) bears the whole Paystack estimate (1.5%) plus its plan's platform cut, out of its commission; 0.75 = tenant and agency half each.
+ * Rent 50,000 at 10% commission, internal plan (0% platform cut): tenant pays 50,000 | cost 750 | agency keeps 5,000 - 750 = 4,250 (8.5%).
+ */
+export function rentFees(rentMinor: number, tier?: unknown, customPct?: unknown, tenantSharePct?: number): RentFees {
   if (!Number.isSafeInteger(rentMinor) || rentMinor <= 0) throw new RangeError("rent must be a positive integer minor unit");
   const R = RENT_FEE_RULES;
-  const tenantFeeMinor = Math.min(pctHalfUp(rentMinor, R.tenantPct), R.tenantCapMinor);
   const paystackEstimateMinor = Math.min(pctHalfUp(rentMinor, R.paystackPct), R.paystackCapMinor);
+  // Under a landlord agreement the split of the 1.5% is the agency's choice: tenantSharePct (0 = the agency bears it all, 0.75 = half each).
+  const tenantFeeMinor = tenantSharePct === undefined ? Math.min(pctHalfUp(rentMinor, R.tenantPct), R.tenantCapMinor) : Math.min(pctHalfUp(rentMinor, Math.max(0, Math.min(R.paystackPct, tenantSharePct))), paystackEstimateMinor);
   const landlordPaystackMinor = Math.max(0, paystackEstimateMinor - tenantFeeMinor);
   const conveniencePct = tier === undefined ? R.conveniencePct : accountConveniencePct({ tier, customPlatformPct: customPct });
   const convenienceMinor = pctHalfUp(rentMinor, conveniencePct);

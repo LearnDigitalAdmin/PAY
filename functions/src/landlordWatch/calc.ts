@@ -23,6 +23,8 @@ export interface CalcInput {
   payments: RawPayment[];
   /** The agent's landlord transcripts, by billing month. */
   transcripts: Record<string, RawTranscript>;
+  /** Deductions recovered under the landlord agreement, KES by month (estimate only; an issued transcript already lists them). */
+  recovered?: Record<string, number>;
   /** Opaque, stable per-tenant reference (never the real id). */
   tenantRef: (tenantId: string) => string;
   now?: Date;
@@ -59,7 +61,7 @@ export function totalsFor(invoices: RawInvoice[], ratePct: number): Totals {
 const STATEMENT_STATUS = new Set(["draft", "finalized", "sent", "acknowledged"]);
 
 /** The agent's statement for a month: their transcript when they issued one, otherwise a clearly-labelled estimate. */
-export function statementFor(t: Totals, transcript: RawTranscript | undefined, ratePct: number, lang: Lang): Statement {
+export function statementFor(t: Totals, transcript: RawTranscript | undefined, ratePct: number, lang: Lang, recovered = 0): Statement {
   if (transcript && transcript.items.length) {
     const items: StatementItem[] = [...transcript.items]
       .sort((a, b) => a.sortOrder - b.sortOrder)
@@ -79,8 +81,9 @@ export function statementFor(t: Totals, transcript: RawTranscript | undefined, r
     items: [
       { label: s.collectedLine, kind: "income", amount: money(t.collected) },
       { label: s.commissionLine(ratePct), kind: "deduction", amount: money(t.commissionOnCollected) },
+      ...(recovered > 0 ? [{ label: lang === "sw" ? "Makato yaliyokubaliwa" : "Agreed deductions recovered", kind: "deduction" as const, amount: money(recovered) }] : []),
     ],
-    income: money(t.collected), deductions: money(t.commissionOnCollected), netPayable: money(t.collected - t.commissionOnCollected),
+    income: money(t.collected), deductions: money(t.commissionOnCollected + recovered), netPayable: money(t.collected - t.commissionOnCollected - recovered),
   };
 }
 
@@ -93,7 +96,7 @@ export function buildOpenSnapshot(input: CalcInput): Snapshot {
 
   const invoicesM = input.invoices.filter((i) => i.billingMonth === month);
   const totals = totalsFor(invoicesM, ratePct);
-  const statement = statementFor(totals, transcripts[month], ratePct, lang);
+  const statement = statementFor(totals, transcripts[month], ratePct, lang, input.recovered?.[month] ?? 0);
 
   // ---- tenants ----
   const byTenant = new Map<string, RawInvoice[]>();
@@ -157,7 +160,7 @@ export function buildOpenSnapshot(input: CalcInput): Snapshot {
   // ---- trend: the last 6 months ending at `month` ----
   const trend = Array.from({ length: TREND_MONTHS }, (_, k) => shiftMonth(month, k - (TREND_MONTHS - 1))).map((m) => {
     const tt = totalsFor(input.invoices.filter((i) => i.billingMonth === m), ratePct);
-    const st = statementFor(tt, transcripts[m], ratePct, lang);
+    const st = statementFor(tt, transcripts[m], ratePct, lang, input.recovered?.[m] ?? 0);
     return { month: m, billed: money(tt.billed), collected: money(tt.collected), pending: money(tt.pending), netPayable: st.netPayable };
   });
 

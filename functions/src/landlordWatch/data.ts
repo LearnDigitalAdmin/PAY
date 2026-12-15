@@ -47,6 +47,8 @@ export async function resolveOwner(db: Db, ownerId: string): Promise<OwnerRef | 
 
 export interface Bundle {
   tenants: RawTenant[]; invoices: RawInvoice[]; payments: RawPayment[]; transcripts: Record<string, RawTranscript>;
+  /** Landlord-agreement deductions actually recovered from rent, KES by billing month (agency landlord management). */
+  recovered: Record<string, number>;
 }
 
 /** Everything the calculation engine needs for one property. Restricted tenants (and their invoices) are left out. */
@@ -109,7 +111,12 @@ export async function loadBundle(db: Db, ref: OwnerRef, month: string): Promise<
     };
   });
 
-  return { tenants, invoices, payments, transcripts };
+  const recovered: Record<string, number> = {};
+  try {
+    const lg = await db.collection("pmsLandlordLedger").where("key", "==", `${ref.userId}_${ref.propertyId}`).limit(1500).get();
+    lg.forEach((d) => { const x = d.data(); if (x.billingMonth && x.deductionsMinor > 0) recovered[x.billingMonth] = (recovered[x.billingMonth] ?? 0) + x.deductionsMinor / 100; });
+  } catch { /* optional */ }
+  return { tenants, invoices, payments, transcripts, recovered };
 }
 
 /** Cheap change detector for cached snapshots: a short hash of the agent's transcript for the month (1 read). */
