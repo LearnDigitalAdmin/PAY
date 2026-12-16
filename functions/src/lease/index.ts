@@ -124,7 +124,7 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
         landlordName: String(x.landlordName ?? "").slice(0, 120), landlordPhone: String(x.landlordPhone ?? "").slice(0, 20),
         propertyName: String(x.propertyName ?? "").slice(0, 120), premises: String(x.premises ?? "").slice(0, 300),
         startDate, endDate, rent: money(x.rent), deposit: money(x.deposit ?? 0), dueDay: Math.min(28, Math.max(1, Number(x.dueDay) || 5)), noticeDays: Math.min(180, Math.max(0, Number(x.noticeDays) || 30)),
-        clauses: cleanClauses(x.clauses), condition: cleanCondition(x.condition), updatedAt: at,
+        clauses: cleanClauses(x.clauses), condition: cleanCondition(x.condition), charges: String(x.charges ?? "").slice(0, 900), updatedAt: at,
       };
       let id = String(x.id ?? "");
       if (id) {

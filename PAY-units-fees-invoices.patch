@@ -1,0 +1,65 @@
+diff --git a/functions/src/landlordMgmt/agreementHtml.ts b/functions/src/landlordMgmt/agreementHtml.ts
+index e372201..3998034 100644
+--- a/functions/src/landlordMgmt/agreementHtml.ts
++++ b/functions/src/landlordMgmt/agreementHtml.ts
+@@ -5,6 +5,7 @@ export interface AgreementInput {
+   ref: string; date: string; brand: Brand; agency: { name: string; phone?: string; email?: string; address?: string };
+   landlord: { name: string; phone: string; email?: string; idNo?: string; kraPin?: string; address?: string };
+   property: { id: string | number; pid?: string; name: string; address?: string; units?: number };
++  fixedFees?: { name: string; amount: number; payer: "tenant" | "landlord"; shortfall: "landlord" | "tenant" }[];
+   mode: "direct" | "legacy"; selfPaid?: boolean; feeSplit?: { tenantPct: number; agencyPct: number }; commissionPct: number; startDate: string; termMonths: number; noticeDays: number;
+   payout: { channel: string; accountMasked: string; accountName?: string };
+   settlement: { collectByDay: number; settleWithinDays?: number; settleOnDay?: number; cycle?: { firstDay: number; finalDay: number } };
+@@ -54,6 +55,9 @@ export function agreementHtml(a: AgreementInput): string {
+       `The Agent may deduct from Rent only: (a) the Commission; (b) the Agreed Deductions in Schedule B or approved later; and (c) amounts the law requires to be withheld. The Agent shall give the Landlord written (SMS or in-Platform) notice, with the amount and the reason, before any new Agreed Deduction is first applied, and shall attach the supporting invoice or receipt on request.`,
+       `Deductions are taken from the first Rent payment that can cover them. If a payment is too small, the Agent takes only what the payment can cover after the Commission and carries the balance forward to the next payment(s) until cleared. <i>Example: where Agreed Deductions of ${kes(500000)} are outstanding and a Rent payment of ${kes(600000)} is received, the full ${kes(500000)} is taken from it (after Commission); if the payment is ${kes(300000)}, ${kes(300000)} (after Commission) is taken and the balance carries over.</i> The Landlord is never paid less than zero, and the Agent shall not recover deductions from the Landlord's own funds except by agreement.`,
+       `Disputed deductions: the Landlord may dispute a deduction within fourteen (14) days of notice. The Agent shall pause recovery of the disputed part until the parties agree or a mediator decides.`]],
++    ...(a.fixedFees?.length ? [["Fixed Property Charges", [
++      `The Property has fixed monthly charges that the Agent collects and pays to the service provider: ${a.fixedFees.map((f) => `${esc(f.name)} (${kes(f.amount * 100)} a month, paid by ${f.payer === "landlord" ? "the Landlord" : "Tenants"})`).join("; ")}.`,
++      `Where Tenants pay a fixed charge, each unit's share is added to its invoice under other charges with a description. ${a.fixedFees.some((f) => f.payer === "tenant" && f.shortfall === "landlord") ? "Where fewer Tenants than units share a charge, each unit's share is the total divided by the number of units and the unrecovered balance is borne by the Landlord. " : ""}${a.fixedFees.some((f) => f.payer === "tenant" && f.shortfall === "tenant") ? "Where fewer Tenants than units share a charge, the occupied units share the whole amount, so each share rises while units are vacant. " : ""}Any amount borne by the Landlord is shown as a separate line on the monthly statement and the transcript, and is deducted from the Landlord's Rent before payout; it is not Commission and the Agent earns nothing on it.`]]] as [string, string[]][] : []),
+     ["Notifications and Statements", [
+       `The Agent shall notify the Landlord by SMS to ${esc(a.landlord.phone)} and through the Landlord Watch facility of: each Rent payment received (amount, unit, Commission, deductions applied and net share); each upcoming or newly added deduction; each settlement made; arrears; notices of vacating; and significant property events.`,
+       `The Agent shall provide a monthly statement by the 7th day of each month showing Rent billed, collected, arrears, Commission, deductions, balance of any carried-over deductions and amounts settled, and shall give the Landlord read access to the same data through the Platform at all times.`]],
+diff --git a/functions/src/landlordMgmt/index.ts b/functions/src/landlordMgmt/index.ts
+index da9afb1..068f9c5 100644
+--- a/functions/src/landlordMgmt/index.ts
++++ b/functions/src/landlordMgmt/index.ts
+@@ -131,7 +131,7 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
+     ref: rec.agreementRef, date: today(), brand, agency: { name: internal ? "Samuhia" : agencyName, phone: root.phone, email: root.email, address: rec.brand?.address || root.address },
+     defaultLogo: `data:image/png;base64,${BRAND_LOGOS.plotYangu.png}`,
+     landlord: rec.landlord, property: { id: rec.propertyId, pid: prop.ownerId, name: rec.propertyName, address: rec.propertyAddress || prop.address, units: prop.maxUnits },
+-    mode: rec.mode, selfPaid: rec.selfPaid === true, feeSplit: rec.feeSplit, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
++    mode: rec.mode, selfPaid: rec.selfPaid === true, fixedFees: rec.fixedFees, feeSplit: rec.feeSplit, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
+     payout: { channel: rec.payout.label, accountMasked: maskAcct(rec.payout.accountNumber), accountName: rec.payout.accountName }, settlement: rec.settlement,
+     deductions: (rec.deductions || []).filter((d: Deduction) => d.status === "open").map((d: Deduction) => ({ label: d.label, totalMinor: d.totalMinor })), extraTerms: rec.extraTerms,
+   });
+@@ -316,6 +316,7 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
+       const key = recKey(a.rootId, propertyId); const ref = db.doc(`${RECS}/${key}`); const old = (await ref.get()).data();
+       // Editing: a blank account number keeps the payout already set up (the client only ever sees it masked).
+       const payIn: Rec = x.payout?.accountNumber ? x.payout : old?.payout ? { channel: old.payout.channel, accountNumber: old.payout.accountNumber, bankCode: old.payout.bankCode, bankName: old.payout.bankName, accountName: old.payout.accountName } : (x.payout ?? {});
++      const fixedFees = (Array.isArray(d.fixedFees) ? d.fixedFees : []).slice(0, 12).map((f: Rec) => ({ name: String(f?.name ?? "").slice(0, 60), amount: Math.max(0, Math.round(Number(f?.amount) || 0)), payer: f?.payer === "landlord" ? "landlord" : "tenant", shortfall: f?.shortfall === "tenant" ? "tenant" : "landlord" })).filter((f: Rec) => f.name && f.amount > 0);
+       const spec = payoutSpec(payIn); const internal = root.internal === true;
+       // Direct split and held-funds payouts need money to flow through us: internal only. Every other agency collects into its OWN account and pays its landlord itself.
+       const mode = internal && d.mode !== "legacy" ? "direct" : "legacy";
+@@ -325,7 +326,7 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
+       const pay = !internal ? {} : keep ? { recipientCode: old!.recipientCode, subaccountCode: old!.subaccountCode } : await setupPayout(draft, spec, mode === "direct");
+       const at = nowIso(); const deductions: Deduction[] = old?.deductions ?? [];
+       const rec: Rec = {
+-        ...draft, status: "active", mode, internal, selfPaid: !internal, feeSplit: ((t) => ({ tenantPct: t, agencyPct: Math.round((1.5 - t) * 100) / 100 }))(Math.round(num(d.feeSplit?.tenantPct, 0, 1.5, 0) * 100) / 100), commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
++        ...draft, status: "active", mode, internal, fixedFees, selfPaid: !internal, feeSplit: ((t) => ({ tenantPct: t, agencyPct: Math.round((1.5 - t) * 100) / 100 }))(Math.round(num(d.feeSplit?.tenantPct, 0, 1.5, 0) * 100) / 100), commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
+         startDate: /^\d{4}-\d{2}-\d{2}$/.test(String(d.startDate)) ? String(d.startDate) : today(), termMonths: num(d.termMonths, 1, 120, 12), noticeDays: num(d.noticeDays, 7, 180, 60),
+         settlement: { collectByDay: num(d.settlement?.collectByDay, 1, 28, 5), ...(mode === "legacy" && (d.settlement?.cycle || (!d.settlement?.settleOnDay && d.settlement?.settleWithinDays === undefined)) ? { cycle: { firstDay: 10, finalDay: 15 } } : d.settlement?.settleOnDay ? { settleOnDay: num(d.settlement.settleOnDay, 1, 28, 10) } : { settleWithinDays: num(d.settlement?.settleWithinDays, 0, 30, 3) }) },
+         payout: { channel: String(payIn.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: payIn.bankName ?? null, accountName: String(payIn.accountName || x.name).slice(0, 100) },
+diff --git a/functions/src/lease/index.ts b/functions/src/lease/index.ts
+index a2ed532..dce01bb 100644
+--- a/functions/src/lease/index.ts
++++ b/functions/src/lease/index.ts
+@@ -124,7 +124,7 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
+         landlordName: String(x.landlordName ?? "").slice(0, 120), landlordPhone: String(x.landlordPhone ?? "").slice(0, 20),
+         propertyName: String(x.propertyName ?? "").slice(0, 120), premises: String(x.premises ?? "").slice(0, 300),
+         startDate, endDate, rent: money(x.rent), deposit: money(x.deposit ?? 0), dueDay: Math.min(28, Math.max(1, Number(x.dueDay) || 5)), noticeDays: Math.min(180, Math.max(0, Number(x.noticeDays) || 30)),
+-        clauses: cleanClauses(x.clauses), condition: cleanCondition(x.condition), updatedAt: at,
++        clauses: cleanClauses(x.clauses), condition: cleanCondition(x.condition), charges: String(x.charges ?? "").slice(0, 900), updatedAt: at,
+       };
+       let id = String(x.id ?? "");
+       if (id) {

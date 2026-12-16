@@ -131,7 +131,7 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
     ref: rec.agreementRef, date: today(), brand, agency: { name: internal ? "Samuhia" : agencyName, phone: root.phone, email: root.email, address: rec.brand?.address || root.address },
     defaultLogo: `data:image/png;base64,${BRAND_LOGOS.plotYangu.png}`,
     landlord: rec.landlord, property: { id: rec.propertyId, pid: prop.ownerId, name: rec.propertyName, address: rec.propertyAddress || prop.address, units: prop.maxUnits },
-    mode: rec.mode, selfPaid: rec.selfPaid === true, feeSplit: rec.feeSplit, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
+    mode: rec.mode, selfPaid: rec.selfPaid === true, fixedFees: rec.fixedFees, feeSplit: rec.feeSplit, commissionPct: rec.commissionPct, startDate: rec.startDate, termMonths: rec.termMonths, noticeDays: rec.noticeDays,
     payout: { channel: rec.payout.label, accountMasked: maskAcct(rec.payout.accountNumber), accountName: rec.payout.accountName }, settlement: rec.settlement,
     deductions: (rec.deductions || []).filter((d: Deduction) => d.status === "open").map((d: Deduction) => ({ label: d.label, totalMinor: d.totalMinor })), extraTerms: rec.extraTerms,
   });
@@ -316,6 +316,7 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
       const key = recKey(a.rootId, propertyId); const ref = db.doc(`${RECS}/${key}`); const old = (await ref.get()).data();
       // Editing: a blank account number keeps the payout already set up (the client only ever sees it masked).
       const payIn: Rec = x.payout?.accountNumber ? x.payout : old?.payout ? { channel: old.payout.channel, accountNumber: old.payout.accountNumber, bankCode: old.payout.bankCode, bankName: old.payout.bankName, accountName: old.payout.accountName } : (x.payout ?? {});
+      const fixedFees = (Array.isArray(d.fixedFees) ? d.fixedFees : []).slice(0, 12).map((f: Rec) => ({ name: String(f?.name ?? "").slice(0, 60), amount: Math.max(0, Math.round(Number(f?.amount) || 0)), payer: f?.payer === "landlord" ? "landlord" : "tenant", shortfall: f?.shortfall === "tenant" ? "tenant" : "landlord" })).filter((f: Rec) => f.name && f.amount > 0);
       const spec = payoutSpec(payIn); const internal = root.internal === true;
       // Direct split and held-funds payouts need money to flow through us: internal only. Every other agency collects into its OWN account and pays its landlord itself.
       const mode = internal && d.mode !== "legacy" ? "direct" : "legacy";
@@ -325,7 +326,7 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
       const pay = !internal ? {} : keep ? { recipientCode: old!.recipientCode, subaccountCode: old!.subaccountCode } : await setupPayout(draft, spec, mode === "direct");
       const at = nowIso(); const deductions: Deduction[] = old?.deductions ?? [];
       const rec: Rec = {
-        ...draft, status: "active", mode, internal, selfPaid: !internal, feeSplit: ((t) => ({ tenantPct: t, agencyPct: Math.round((1.5 - t) * 100) / 100 }))(Math.round(num(d.feeSplit?.tenantPct, 0, 1.5, 0) * 100) / 100), commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
+        ...draft, status: "active", mode, internal, fixedFees, selfPaid: !internal, feeSplit: ((t) => ({ tenantPct: t, agencyPct: Math.round((1.5 - t) * 100) / 100 }))(Math.round(num(d.feeSplit?.tenantPct, 0, 1.5, 0) * 100) / 100), commissionPct: num(d.commissionPct ?? prop.agentCommissionRate, 0, 50, 10),
         startDate: /^\d{4}-\d{2}-\d{2}$/.test(String(d.startDate)) ? String(d.startDate) : today(), termMonths: num(d.termMonths, 1, 120, 12), noticeDays: num(d.noticeDays, 7, 180, 60),
         settlement: { collectByDay: num(d.settlement?.collectByDay, 1, 28, 5), ...(mode === "legacy" && (d.settlement?.cycle || (!d.settlement?.settleOnDay && d.settlement?.settleWithinDays === undefined)) ? { cycle: { firstDay: 10, finalDay: 15 } } : d.settlement?.settleOnDay ? { settleOnDay: num(d.settlement.settleOnDay, 1, 28, 10) } : { settleWithinDays: num(d.settlement?.settleWithinDays, 0, 30, 3) }) },
         payout: { channel: String(payIn.channel || "mpesa"), label: spec.label, accountNumber: spec.acct, bankCode: spec.bank, bankName: payIn.bankName ?? null, accountName: String(payIn.accountName || x.name).slice(0, 100) },
