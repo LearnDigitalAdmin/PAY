@@ -42,6 +42,11 @@ function myregisterDb(): admin.firestore.Firestore {
 import { PAYSTACK_SECRET_KEY, PAYSTACK_API_BASE } from "./desk/paystack";
 import { handleLmmCharge, handleLmmTransfer } from "./lmm";
 import { handleLmmxCharge, handleLmmxTransfer } from "./lmmx";
+import { registerFeeDb } from "./schoolfees/db";
+import { settleFeePayment, markFeePaymentFailed } from "./schoolfees/service";
+// School fees reuse this exact accessor (it owns the one-time settings() call on the shared instance). Registered here, AFTER the
+// import above has run, because compiled imports execute in source order.
+registerFeeDb(myregisterDb);
 import { alertOps as lmmAlert } from "./lmm/alert";
 import { firstName } from "./lmm/dear";
 import { createSealedRecipient } from "./lmm/recipient";
@@ -1941,6 +1946,11 @@ export const paystackCallback = onRequest({
         await settleReportPayment(db, reference, data, metadata);
       }
 
+      // ── Shule Yangu school fee: verified with Paystack, then credited to the student's account in the MyRegister project ──
+      else if (reference.startsWith("SFP_")) {
+        await settleFeePayment(reference, Number(data.amount));
+      }
+
       // ── NEW: SMS top-up → settle in project 2 ────────────────────────────
       else if (chargeType === "sms_topup" || reference.startsWith("SMS_")) {
         if (metadata.targetProject === "pms") {
@@ -2051,6 +2061,8 @@ export const paystackCallback = onRequest({
         await failCreditPayment(db, reference, data.gateway_response);
       } else if (reference.startsWith("CRP_")) {
         await failReportPayment(db, reference, data.gateway_response);
+      } else if (reference.startsWith("SFP_")) {
+        await markFeePaymentFailed(reference, data.gateway_response);
       } else if (chargeType === "sms_topup" || reference.startsWith("SMS_")) {
         const targetDb = data.metadata?.targetProject === "pms" ? db : db2;
         const pendingRef = targetDb.collection("sms-topup-transactions").doc(reference);
@@ -3493,3 +3505,6 @@ export const desk_runRentBatch = onDocumentCreated({
 });
 // redeploy 2026-10-22 
 // redeploy 2026-10-23 
+
+// Shule Yangu school fees (HMAC-signed API used by the WhatsApp bot).
+export { schoolFeeApi } from "./schoolfees";
