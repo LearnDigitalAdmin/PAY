@@ -38,10 +38,10 @@ export const normaliseAdmissionNo = (raw: string): string => raw.trim().toUpperC
 const firstNameKey = (s: string): string => (s.trim().split(/\s+/)[0] ?? "").toLowerCase().replace(/[^a-z\u00c0-\u024f]/g, "");
 export const maskName = (s: string): string => s.trim().split(/\s+/).map((w) => (w ? `${w[0]}***` : "")).join(" ");
 
-interface SchoolDoc { name?: string; supportAgents?: Record<string, unknown> | null }
+export interface SchoolDoc { name?: string; supportAgents?: Record<string, unknown> | null }
 interface SettingsDoc { parentSharePct?: unknown; payCode?: unknown }
 interface SettlementDoc { subaccountCode?: unknown; status?: unknown; holdUntil?: unknown }
-interface StudentDoc { name?: string; schoolId?: string; admissionNo?: string; classCode?: string; archived?: boolean }
+export interface StudentDoc { name?: string; schoolId?: string; admissionNo?: string; classCode?: string; archived?: boolean }
 export interface Charge { name: string; termKey: string; amountMinor: number; paidMinor: number; balanceMinor: number; dueAt: number; source: string }
 interface AccountDoc { charges?: Record<string, Charge>; creditMinor?: number; owedMinor?: number; paidMinor?: number }
 
@@ -66,7 +66,7 @@ export function collectionState(settings: SettingsDoc | undefined, settlement: S
   return { active: true, sharePct: share as number, subaccount: sub };
 }
 
-async function rateOk(bucket: string, max: number, windowMs: number): Promise<boolean> {
+export async function rateOk(bucket: string, max: number, windowMs: number): Promise<boolean> {
   const ref = feeDb().doc(`${FEE_COL.attempts}/rl_${sha(bucket).slice(0, 24)}_${Math.floor(Date.now() / windowMs)}`);
   return feeDb().runTransaction(async (tx) => {
     const n = ((await tx.get(ref)).data() as { n?: number } | undefined)?.n ?? 0;
@@ -76,7 +76,7 @@ async function rateOk(bucket: string, max: number, windowMs: number): Promise<bo
   });
 }
 
-async function loadSchool(schoolId: string) {
+export async function loadSchool(schoolId: string) {
   const db = feeDb();
   const [school, settings, settlement] = await Promise.all([
     db.doc(`${FEE_COL.schools}/${schoolId}`).get(), db.doc(`${FEE_COL.settings}/${schoolId}`).get(), db.doc(`${FEE_COL.settlement}/${schoolId}`).get(),
@@ -137,7 +137,7 @@ export async function startPayment(input: Record<string, unknown>, now = Date.no
   const stSnap = await db.doc(`${FEE_COL.students}/${ch.st}`).get();
   const st = stSnap.data() as StudentDoc | undefined;
   if (!st || st.schoolId !== ch.sc || st.archived) return fail("STUDENT_NOT_FOUND", "We could not find that student. Please start again.");
-  const { school, settings, settlement } = await loadSchool(ch.sc);
+  const { school, settings } = await loadSchool(ch.sc);
   if (!school) return fail("NOT_ACCEPTING", "This school is not yet set up to receive fee payments here. Please ask the school.");
 
   const typed = firstNameKey(typeof input.confirmName === "string" ? input.confirmName : "");
@@ -151,19 +151,37 @@ export async function startPayment(input: Record<string, unknown>, now = Date.no
     return fail("NAME_MISMATCH", "That name does not match the student. You have one more try.");
   }
 
+  return startForStudent({ schoolId: ch.sc, studentId: ch.st, phone: phone.e164, amountMinor: input.amountMinor, by: "payer" }, now);
+}
+
+export type StartOk = { ok: true; reference: string; displayText: string; feeMinor: number; parentExtraMinor: number; chargeMinor: number; balanceMinor: number };
+
+/**
+ * The money step, shared by every way a payment can start. Callers have ALREADY proven who is paying for which student:
+ * the payer typed the child's name (WhatsApp, payer), a signed-in parent whose number is on the student's record (bot, parent),
+ * or a school admin (Register screen or bot, admin). Amounts, split and subaccount are loaded and computed here, always.
+ */
+export async function startForStudent(i: { schoolId: string; studentId: string; phone: string; amountMinor?: unknown; by: "payer" | "parent" | "admin" }, now = Date.now()): Promise<Fail | StartOk> {
+  const db = feeDb();
+  const { schoolId, studentId, phone: payerPhone } = i;
+  const stSnap = await db.doc(`${FEE_COL.students}/${studentId}`).get();
+  const st = stSnap.data() as StudentDoc | undefined;
+  if (!st || st.schoolId !== schoolId || st.archived) return fail("STUDENT_NOT_FOUND", "We could not find that student.");
+  const { school, settings, settlement } = await loadSchool(schoolId);
+  if (!school) return fail("NOT_ACCEPTING", "This school is not yet set up to receive fee payments here. Please ask the school.");
   const state = collectionState(settings, settlement, now);
   if (!state.active) return fail("NOT_ACCEPTING", "This school is not yet set up to receive fee payments here. Please ask the school.");
 
-  const account = (await db.doc(`${FEE_COL.accounts}/${ch.sc}_${ch.st}`).get()).data() as AccountDoc | undefined;
+  const account = (await db.doc(`${FEE_COL.accounts}/${schoolId}_${studentId}`).get()).data() as AccountDoc | undefined;
   const items = chargesToItems(account?.charges);
   const owed = totalOwedMinor(items);
   if (owed <= 0) return fail("NOTHING_DUE", "There is no fee balance due for this student. Thank you!");
-  const amount = input.amountMinor === undefined || input.amountMinor === null ? owed : input.amountMinor;
+  const amount = i.amountMinor === undefined || i.amountMinor === null ? owed : i.amountMinor;
   if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 100) return fail("BAD_AMOUNT", "Please enter an amount of at least KES 1.");
   if (amount > owed) return fail("BAD_AMOUNT", "That is more than the balance due. Please enter the balance or less.");
 
-  if (!(await rateOk(`pay|${phone.e164}`, PHONE_PAYMENTS_PER_DAY, 86_400_000))) return fail("RATE", "Too many payment attempts today. Please try again tomorrow.");
-  const recent = (await db.collection(FEE_COL.payments).where("studentId", "==", ch.st).where("status", "==", "pending").limit(5).get())
+  if (!(await rateOk(`pay|${payerPhone}`, PHONE_PAYMENTS_PER_DAY, 86_400_000))) return fail("RATE", "Too many payment attempts today. Please try again tomorrow.");
+  const recent = (await db.collection(FEE_COL.payments).where("studentId", "==", studentId).where("status", "==", "pending").limit(5).get())
     .docs.some((d) => now - Number((d.data() as { createdAt?: number }).createdAt) < PENDING_WINDOW_MS);
   if (recent) return fail("PENDING_EXISTS", "A payment for this student is still waiting. Please finish it on your phone, or wait 3 minutes.");
 
@@ -174,17 +192,17 @@ export async function startPayment(input: Record<string, unknown>, now = Date.no
     throw e;
   }
   const splitCode = await getOrCreateFlatSplit([{ subaccount: state.subaccount, amountMinor: q.schoolNetMinor }], "schoolfee", q.chargeMinor);
-  const reference = `${PAY_REF_PREFIX}${ch.sc}_${now.toString(36)}${crypto.randomBytes(3).toString("hex")}`.slice(0, 60);
+  const reference = `${PAY_REF_PREFIX}${schoolId}_${now.toString(36)}${crypto.randomBytes(3).toString("hex")}`.slice(0, 60);
   await db.doc(`${FEE_COL.payments}/${reference}`).create({
-    reference, schoolId: ch.sc, studentId: ch.st, payerPhone: phone.e164, status: "initiating", createdAt: now,
+    reference, schoolId, studentId, payerPhone, status: "initiating", createdAt: now, initiatedBy: i.by,
     feeMinor: q.feeMinor, parentSharePct: q.parentSharePct, rates, subaccount: state.subaccount, splitCode,
     serviceFeeMinor: q.serviceFeeMinor, parentExtraMinor: q.parentExtraMinor, chargeMinor: q.chargeMinor, schoolNetMinor: q.schoolNetMinor, platformNetMinor: q.platformNetMinor,
   });
   try {
     const res = await axios.post(`${PAYSTACK_API_BASE}/charge`, {
-      email: `schoolfee.${ch.sc}@samuhia.co.ke`, amount: q.chargeMinor, currency: "KES", reference, split_code: splitCode,
-      mobile_money: { phone: phone.e164, provider: "mpesa" },
-      metadata: { chargeType: "school_fee", schoolId: ch.sc, studentId: ch.st, feeMinor: q.feeMinor },
+      email: `schoolfee.${schoolId}@samuhia.co.ke`, amount: q.chargeMinor, currency: "KES", reference, split_code: splitCode,
+      mobile_money: { phone: payerPhone, provider: "mpesa" },
+      metadata: { chargeType: "school_fee", schoolId, studentId, feeMinor: q.feeMinor },
     }, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, "Content-Type": "application/json" }, timeout: 30_000 });
     if (!res.data?.status) throw new Error(res.data?.message || "Paystack refused the charge");
     await db.doc(`${FEE_COL.payments}/${reference}`).update({ status: "pending" });
@@ -194,6 +212,26 @@ export async function startPayment(input: Record<string, unknown>, now = Date.no
     const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message || (err as Error)?.message || "";
     return fail("START_FAILED", `The payment could not be started${msg ? `: ${String(msg).slice(0, 80)}` : "."}`);
   }
+}
+
+/** What a payment WOULD cost, with nothing started: lets the bot show the exact amount before the M-PESA prompt is sent. */
+export async function previewForStudent(i: { schoolId: string; studentId: string; amountMinor?: unknown }, now = Date.now()):
+  Promise<Fail | { ok: true; owedMinor: number; feeMinor: number; parentExtraMinor: number; chargeMinor: number }> {
+  const db = feeDb();
+  const st = (await db.doc(`${FEE_COL.students}/${i.studentId}`).get()).data() as StudentDoc | undefined;
+  if (!st || st.schoolId !== i.schoolId || st.archived) return fail("STUDENT_NOT_FOUND", "We could not find that student.");
+  const { settings, settlement } = await loadSchool(i.schoolId);
+  const state = collectionState(settings, settlement, now);
+  if (!state.active) return fail("NOT_ACCEPTING", "This school is not yet set up to receive fee payments here. Please ask the school.");
+  const owed = totalOwedMinor(chargesToItems(((await db.doc(`${FEE_COL.accounts}/${i.schoolId}_${i.studentId}`).get()).data() as AccountDoc | undefined)?.charges));
+  if (owed <= 0) return fail("NOTHING_DUE", "There is no fee balance due for this student. Thank you!");
+  const amount = i.amountMinor === undefined || i.amountMinor === null ? owed : i.amountMinor;
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 100) return fail("BAD_AMOUNT", "Please enter an amount of at least KES 1.");
+  if (amount > owed) return fail("BAD_AMOUNT", "That is more than the balance due. Please enter the balance or less.");
+  try {
+    const q = quote(amount, state.sharePct, await loadRates());
+    return { ok: true, owedMinor: owed, feeMinor: q.feeMinor, parentExtraMinor: q.parentExtraMinor, chargeMinor: q.chargeMinor };
+  } catch (e) { if (e instanceof FeeMathError) return fail("BAD_AMOUNT", e.message); throw e; }
 }
 
 export function chargesToItems(charges: Record<string, Charge> | undefined): OwedItem[] {
@@ -256,14 +294,15 @@ export async function settleFeePayment(reference: string, webhookAmount: number,
         const owed = Object.values(charges).reduce((n, c) => n + Math.max(0, c.balanceMinor), 0);
         const credit = (acc.creditMinor ?? 0) + r.creditMinor;
         const [sch, st] = await Promise.all([tx.get(db.doc(`${FEE_COL.schools}/${p.schoolId}`)), tx.get(db.doc(`${FEE_COL.students}/${p.studentId}`))]);
+        const nb = new Date(now + 3 * 3_600_000).toISOString(); const dayKey = nb.slice(0, 10), monthKey = nb.slice(0, 7);
         const rcpt = {
           receiptNo, verifyCode: rand(8), reference, schoolId: p.schoolId, schoolName: (sch.data() as SchoolDoc | undefined)?.name ?? "", studentId: p.studentId,
           studentName: (st.data() as StudentDoc | undefined)?.name ?? "", admissionNo: (st.data() as StudentDoc | undefined)?.admissionNo ?? "",
           amountMinor: p.feeMinor, parentExtraMinor: p.parentExtraMinor, chargedMinor: p.chargeMinor, allocations: r.allocations.map((a) => ({ itemId: a.itemId, name: charges[a.itemId]?.name ?? "", appliedMinor: a.appliedMinor })),
-          creditAddedMinor: r.creditMinor, balanceAfterMinor: owed, payerPhoneLast4: p.payerPhone.slice(-4), paidAt: now,
+          creditAddedMinor: r.creditMinor, balanceAfterMinor: owed, payerPhoneLast4: p.payerPhone.slice(-4), paidAt: now, dayKey, monthKey,
         };
         tx.update(aref, { charges, owedMinor: owed, creditMinor: credit, paidMinor: (acc.paidMinor ?? 0) + r.totalAppliedMinor, lastPaymentAt: now });
-        tx.update(pref, { status: "success", paidAt: now, receiptNo, paystackFeeActualMinor: v.fees, paidMinor: v.amount });
+        tx.update(pref, { status: "success", paidAt: now, receiptNo, paystackFeeActualMinor: v.fees, paidMinor: v.amount, dayKey, monthKey });
         tx.create(db.doc(`${FEE_COL.receipts}/${receiptNo}`), rcpt);
         tx.create(db.doc(`${FEE_COL.notifications}/${reference}`), { kind: "receipt", status: "queued", to: p.payerPhone, receiptNo, schoolId: p.schoolId, studentId: p.studentId, createdAt: now });
         return "credited" as const;

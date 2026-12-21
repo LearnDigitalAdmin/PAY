@@ -19,6 +19,6 @@ export function feeDb(): admin.firestore.Firestore {
 
 export const FEE_COL = {
   schoolCodes: "schoolCodes", schools: "schools", settings: "schoolFeeSettings", settlement: "schoolSettlement",
-  accounts: "studentAccounts", payments: "feePayments", receipts: "feeReceipts", notifications: "feeNotifications",
+  accounts: "studentAccounts", structures: "feeStructures", payments: "feePayments", receipts: "feeReceipts", notifications: "feeNotifications",
   attempts: "fee_confirm_attempts", flags: "fee_flags", students: "students", config: "platform_config", deskRequests: "desk_requests",
 } as const;

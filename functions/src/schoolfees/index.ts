@@ -2,10 +2,19 @@
 import { onRequest } from "firebase-functions/v2/https";
 import { BUNDLE_SECRETS } from "../secretsBundle";
 import { SCHOOLFEE_API_KEY, verifyRequest } from "./auth";
-import { paymentStatus, resolvePayer, startPayment, verifyReceipt } from "./service";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { JOB_QUEUE } from "../scheduler/jobOptions";
+import { checkSafaricomPhone } from "../phone/safaricom";
+import { paymentStatus, resolvePayer, startForStudent, startPayment, verifyReceipt } from "./service";
+import { botAction } from "./bot";
+import { processFeeNotifications, sendStructureSms } from "./notify";
+
+export { schoolDocLink } from "./docs";
+
+const BOT_ACTIONS = new Set(["botLogin", "botVerify", "botMe", "pChildren", "pBalance", "pReceipts", "pStructure", "pAttendance", "pPay", "pStatus", "pQuote", "aLookup", "aStructures", "tClasses", "tClassFees", "tAttendance", "aClasses", "aSummary", "aDefaulters", "aReceipts", "aPay", "aStructureSms"]);
 
 export const schoolFeeApi = onRequest(
-  { region: "africa-south1", secrets: BUNDLE_SECRETS, memory: "256MiB", timeoutSeconds: 60, maxInstances: 10, cors: false },
+  { region: "africa-south1", secrets: BUNDLE_SECRETS, memory: "512MiB", timeoutSeconds: 90, maxInstances: 10, cors: false },
   async (req, res) => {
     res.set("Cache-Control", "no-store");
     if (req.method !== "POST") { res.status(405).json({ ok: false, code: "METHOD", message: "POST only." }); return; }
@@ -19,7 +28,17 @@ export const schoolFeeApi = onRequest(
         case "pay": res.json(await startPayment(body)); return;
         case "status": res.json(await paymentStatus(body.reference)); return;
         case "verifyReceipt": res.json(await verifyReceipt(body)); return;
-        default: res.status(400).json({ ok: false, code: "ACTION", message: "Unknown action." });
+        // Called by the Register server after IT has proven the caller is the school's admin (same signed channel as the bot).
+        case "adminPay": {
+          const ph = checkSafaricomPhone(body.payPhone);
+          if (!ph.ok) { res.json({ ok: false, code: "BAD_PHONE", message: ph.message }); return; }
+          res.json(await startForStudent({ schoolId: String(body.schoolId ?? ""), studentId: String(body.studentId ?? ""), phone: ph.e164, amountMinor: body.amountMinor, by: "admin" }));
+          return;
+        }
+        case "adminStructureSms": res.json(await sendStructureSms({ schoolId: String(body.schoolId ?? ""), classCode: String(body.classCode ?? ""), termKey: String(body.termKey ?? ""), requestedBy: String(body.requestedBy ?? "") })); return;
+        default:
+          if (BOT_ACTIONS.has(String(body.action))) { res.json(await botAction(String(body.action), body)); return; }
+          res.status(400).json({ ok: false, code: "ACTION", message: "Unknown action." });
       }
     } catch (e) {
       console.error("schoolFeeApi error", e);
@@ -27,3 +46,7 @@ export const schoolFeeApi = onRequest(
     }
   },
 );
+
+/** Retries receipt / alert SMS that were waiting for message tokens (or failed), every 10 minutes. Added to the single scheduler hub. */
+export const jobSchoolFeeNotify = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 300, memory: "256MiB", secrets: BUNDLE_SECRETS },
+  async () => { console.log("jobSchoolFeeNotify", await processFeeNotifications(40, Date.now() + 240_000)); });

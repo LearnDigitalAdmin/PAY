@@ -17,6 +17,20 @@
           }
         },
         {
+          "source": "/s/**",
+          "function": {
+            "functionId": "schoolDocLink",
+            "region": "us-central1"
+          }
+        },
+        {
+          "source": "/v/**",
+          "function": {
+            "functionId": "schoolDocLink",
+            "region": "us-central1"
+          }
+        },
+        {
           "source": "**",
           "destination": "/index.html"
         }

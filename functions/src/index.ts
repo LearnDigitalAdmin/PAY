@@ -44,6 +44,7 @@ import { handleLmmCharge, handleLmmTransfer } from "./lmm";
 import { handleLmmxCharge, handleLmmxTransfer } from "./lmmx";
 import { registerFeeDb } from "./schoolfees/db";
 import { settleFeePayment, markFeePaymentFailed } from "./schoolfees/service";
+import { processNotification } from "./schoolfees/notify";
 // School fees reuse this exact accessor (it owns the one-time settings() call on the shared instance). Registered here, AFTER the
 // import above has run, because compiled imports execute in source order.
 registerFeeDb(myregisterDb);
@@ -1948,7 +1949,11 @@ export const paystackCallback = onRequest({
 
       // ── Shule Yangu school fee: verified with Paystack, then credited to the student's account in the MyRegister project ──
       else if (reference.startsWith("SFP_")) {
-        await settleFeePayment(reference, Number(data.amount));
+        const settled = await settleFeePayment(reference, Number(data.amount));
+        if (settled === "credited") {
+          // Receipt + alert SMS. Never allowed to fail the webhook: the money is already credited, a held/failed notice is retried by jobSchoolFeeNotify.
+          try { await processNotification(reference); } catch (e) { console.error("school fee notification", reference, (e as Error).message); }
+        }
       }
 
       // ── NEW: SMS top-up → settle in project 2 ────────────────────────────
@@ -3507,4 +3512,4 @@ export const desk_runRentBatch = onDocumentCreated({
 // redeploy 2026-10-23 
 
 // Shule Yangu school fees (HMAC-signed API used by the WhatsApp bot).
-export { schoolFeeApi } from "./schoolfees";
+export { schoolFeeApi, schoolDocLink, jobSchoolFeeNotify } from "./schoolfees";

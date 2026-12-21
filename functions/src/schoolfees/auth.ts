@@ -39,3 +39,21 @@ export function readChallenge(key: string, token: unknown, now = Date.now()): Ch
     return c.v === 1 && c.exp > now && c.sc && c.st ? c : null;
   } catch { return null; }
 }
+
+/** Bot login sessions. Staff (teacher/admin) actions last 12 hours; parent actions last 30 days. Always bound to one phone number. */
+export interface Session { v: 1; ph: string; se: number; pe: number }
+export const STAFF_TTL_MS = 12 * 3_600_000;
+export const PARENT_TTL_MS = 30 * 86_400_000;
+export function makeSession(key: string, ph: string, now = Date.now()): string {
+  const p = b64(JSON.stringify({ v: 1, ph, se: now + STAFF_TTL_MS, pe: now + PARENT_TTL_MS } satisfies Session));
+  return `${p}.${crypto.createHmac("sha256", key).update(`sess|${p}`).digest("hex")}`;
+}
+export function readSession(key: string, token: unknown, phone: string, now = Date.now()): Session | null {
+  if (!key || typeof token !== "string") return null;
+  const [p, sig] = token.split(".");
+  if (!p || !sig || !safeEq(sig, crypto.createHmac("sha256", key).update(`sess|${p}`).digest("hex"))) return null;
+  try {
+    const s = JSON.parse(Buffer.from(p, "base64url").toString()) as Session;
+    return s.v === 1 && s.ph === phone && s.pe > now ? s : null;
+  } catch { return null; }
+}
