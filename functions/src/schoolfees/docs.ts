@@ -93,7 +93,7 @@ export const schoolDocLink = onRequest({ region: "us-central1", memory: "1GiB", 
     const pdf = await getPdf(m[1]);
     if (!pdf) { res.status(404).send("Document not available"); return; }
     deskDb().collection(LINKS_COL).doc(m[1]).update({ clicks: admin.firestore.FieldValue.increment(1) }).catch(() => undefined);
-    res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "1" ? "attachment" : "inline"}; filename="shule-yangu-${m[1]}.pdf"` });
+    res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "0" ? "inline" : "attachment"}; filename="shule-yangu-${m[1]}.pdf"` });
     res.send(pdf);
   } catch (e) {
     console.error("schoolDocLink", (e as Error).message);
