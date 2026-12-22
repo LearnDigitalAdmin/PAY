@@ -3,7 +3,7 @@
 # Existing keys in the bundle are kept untouched. Run from the PAY repo root in Git Bash:  bash scripts/add-schoolfee-key.sh
 # It prints the new key ONCE at the end: keep it, the DESK bot needs the same value in the next phase.
 set -euo pipefail
-PROJECT="$(node -e 'console.log(require("./.firebaserc").projects.default)')"
+PROJECT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(".firebaserc","utf8")).projects.default)')"
 CUR="$(firebase functions:secrets:access app-secrets-bundle --project "$PROJECT")"
 [ -n "$CUR" ] || { echo "Could not read app-secrets-bundle. Run 'firebase login' and try again."; exit 1; }
 NEWKEY="$(node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))')"
