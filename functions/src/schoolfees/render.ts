@@ -9,6 +9,10 @@ import { SHULE_YANGU_LOGO_PNG } from "./brandShule";
 
 export interface Brand { schoolName: string; tagline?: string; address?: string; phone?: string; email?: string; accent: string; logo?: string; footerNote?: string }
 export const DEFAULT_ACCENT = "#00a07a";
+/** The Samuhia WhatsApp bot parents pay through. */
+export const WHATSAPP_NUMBER = "254101716473";
+export const WHATSAPP_LINK = `https://wa.me/${WHATSAPP_NUMBER}`;
+export const WHATSAPP_SHORT = `wa.me/${WHATSAPP_NUMBER}`;
 const MAX_LOGO_BYTES = 500 * 1024;
 
 export const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
@@ -78,7 +82,7 @@ export function structureHtml(b: Brand, s: StructureView): string {
 <div class="ttl"><h2>Fee structure</h2><div class="no">${esc(s.termLabel)}<br>${esc(s.classCode)}</div></div>
 <table><thead><tr><th>Item</th><th class="r">Amount</th></tr></thead><tbody>${s.items.map((i) => `<tr><td>${esc(i.name)}</td><td class="r">${kes(i.amountMinor)}</td></tr>`).join("")}<tr class="t"><td>Total per student</td><td class="r">${kes(total)}</td></tr></tbody></table>
 <div class="box" style="margin-top:12px"><span class="note">Due date</span><div class="big">${esc(date(s.dueAt))}</div></div>
-${s.payCode ? `<div class="box"><b>How to pay</b><p class="note" style="margin:4px 0 0">Pay on WhatsApp${s.whatsapp ? ` (${esc(s.whatsapp)})` : ""}: choose <b>Shule Yangu</b> &rarr; <b>Pay fees</b>. School code: <b style="font-size:14px;letter-spacing:1px">SY-${esc(s.payCode)}</b>. You pay by M-PESA and get a receipt by SMS.</p></div>` : ""}
+${s.payCode ? `<div class="box"><b>How to pay</b><p class="note" style="margin:4px 0 0">Pay on WhatsApp: message <b>${esc(s.whatsapp || WHATSAPP_NUMBER)}</b> (${esc(WHATSAPP_SHORT)}), choose <b>Shule Yangu</b> &rarr; <b>Pay fees</b>. School code: <b style="font-size:14px;letter-spacing:1px">SY-${esc(s.payCode)}</b>. You pay by M-PESA and get a receipt by SMS.</p></div>` : ""}
 <p class="note">Part-payments are welcome. Each payment is applied to the oldest fee first. Fees may be adjusted for individual students.</p>`);
 }
 

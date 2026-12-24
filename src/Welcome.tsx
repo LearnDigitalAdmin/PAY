@@ -166,6 +166,13 @@ const Welcome: React.FC = () => {
           <p>© 2026 Samuhia Payments. All rights reserved.</p>
           <div className="mt-3 space-x-4">
             <button
+              onClick={() => navigate('/fees')}
+              className="hover:text-gray-900 transition-colors"
+            >
+              Pay school fees
+            </button>
+            <span>·</span>
+            <button
               onClick={() => navigate('/contact')}
               className="hover:text-gray-900 transition-colors"
             >

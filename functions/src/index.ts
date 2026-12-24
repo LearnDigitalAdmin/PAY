@@ -3513,3 +3513,4 @@ export const desk_runRentBatch = onDocumentCreated({
 
 // Shule Yangu school fees (HMAC-signed API used by the WhatsApp bot).
 export { schoolFeeApi, schoolDocLink, jobSchoolFeeNotify } from "./schoolfees";
+export { feeMe, feeFindSchool, feeLinkChild, feeUnlinkChild, feeQuoteChild, feePayChild, feePayStatus, feeSchoolOverview } from "./schoolfees/portal";

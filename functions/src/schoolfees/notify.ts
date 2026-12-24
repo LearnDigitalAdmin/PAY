@@ -11,7 +11,8 @@
 import { sendHpSms } from "../hpSms";
 import { FEE_COL, feeDb } from "./db";
 import { createDocLink, docUrl } from "./docs";
-import { kes } from "./render";
+import { StructureData, classStructureOf, rosterClasses, structuresForClass } from "./structures";
+import { WHATSAPP_SHORT, kes } from "./render";
 
 export const RECEIPT_TOKEN_MULTIPLIER = 3;
 const HELD_MAX_AGE_MS = 7 * 86_400_000;
@@ -47,7 +48,7 @@ export async function processNotification(reference: string, now = Date.now()): 
   let code = r.linkCode;
   if (!code) { code = await createDocLink({ kind: "receipt", schoolId: String(n0.schoolId), receiptNo: r.receiptNo }); await rs.ref.update({ linkCode: code }); }
   const sch = short(school.name ?? "School", 26);
-  const parentMsg = `${sch}: KES ${(r.amountMinor / 100).toLocaleString("en-KE")} received for ${firstName(r.studentName)}. Balance ${kes(r.balanceAfterMinor)}. Receipt: ${docUrl(code)}`;
+  const parentMsg = `${sch}: KES ${(r.amountMinor / 100).toLocaleString("en-KE")} received for ${firstName(r.studentName)}. Balance ${kes(r.balanceAfterMinor)}. Receipt: ${docUrl(code)}${r.balanceAfterMinor > 0 ? ` Pay balance on WhatsApp: ${WHATSAPP_SHORT}` : ""}`;
   const adminMsg = `Fee received ${kes(r.amountMinor)}: ${short(r.studentName, 24)}${st?.classCode ? ` (${st.classCode})` : ""}. Receipt ${r.receiptNo}.`;
   const parents = [...new Set([n0.to, st?.parentPhone, st?.parentWhatsApp].map((p) => normalisePhone(p)).filter((p): p is string => !!p))];
   const adminTo = normalisePhone(school.adminPhone || school.phone);
@@ -103,18 +104,21 @@ export async function processFeeNotifications(limit = 40, deadlineMs = Infinity)
 export async function sendStructureSms(i: { schoolId: string; classCode: string; termKey: string; requestedBy: string }, now = Date.now()):
   Promise<{ ok: true; recipients: number; tokens: number; link: string } | { ok: false; code: string; message: string }> {
   const db = feeDb();
-  const sref = await db.collection(FEE_COL.structures).where("schoolId", "==", i.schoolId).where("termKey", "==", i.termKey).where("classCode", "==", i.classCode).limit(1).get();
-  if (sref.empty) return { ok: false, code: "NO_STRUCTURE", message: "Save the fee structure for that class and term first." };
-  const s = sref.docs[0].data() as { items: { name: string; amountMinor: number }[]; dueAt: number };
+  const cs = await classStructureOf(i.schoolId);
+  const sdoc = (await structuresForClass(i.schoolId, i.classCode, cs)).find((d) => (d.data() as StructureData).termKey === i.termKey);
+  if (!sdoc) return { ok: false, code: "NO_STRUCTURE", message: "Save the fee structure for that class and term first." };
+  const s = sdoc.data() as StructureData;
+  const classesServed = await rosterClasses(i.schoolId, i.classCode, i.termKey, cs);
   const school = (await db.doc(`${FEE_COL.schools}/${i.schoolId}`).get()).data() as { name?: string; adminUid?: string } | undefined;
   if (!school?.adminUid) return { ok: false, code: "NO_SCHOOL", message: "School not found." };
-  const roster = (await db.collection(FEE_COL.students).where("schoolId", "==", i.schoolId).where("classCode", "==", i.classCode).limit(2000).get()).docs
-    .map((d) => d.data() as { parentPhone?: string; parentWhatsApp?: string; archived?: boolean }).filter((x) => !x.archived);
+  const rosterDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  for (let k = 0; k < classesServed.length; k += 30) rosterDocs.push(...(await db.collection(FEE_COL.students).where("schoolId", "==", i.schoolId).where("classCode", "in", classesServed.slice(k, k + 30)).limit(2000).get()).docs);
+  const roster = rosterDocs.map((d) => d.data() as { parentPhone?: string; parentWhatsApp?: string; archived?: boolean }).filter((x) => !x.archived);
   const phones = [...new Set(roster.flatMap((x) => [normalisePhone(x.parentPhone) ?? normalisePhone(x.parentWhatsApp)]).filter((p): p is string => !!p))];
   if (!phones.length) return { ok: false, code: "NO_RECIPIENTS", message: "No parent phone numbers found for that class." };
   const code = await createDocLink({ kind: "structure", schoolId: i.schoolId, termKey: i.termKey, classCode: i.classCode, items: s.items, dueAt: s.dueAt });
   const total = s.items.reduce((n, x) => n + x.amountMinor, 0);
-  const msg = `${short(school.name ?? "School", 26)}: ${i.termKey.split("_")[1].replace("T", "Term ")} fees for ${i.classCode} are ${kes(total)}. Full structure: ${docUrl(code)}`;
+  const msg = `${short(school.name ?? "School", 26)}: ${i.termKey.split("_")[1].replace("T", "Term ")} fees for ${i.classCode} are ${kes(total)}. Full structure: ${docUrl(code)} Pay via WhatsApp: ${WHATSAPP_SHORT}`;
   const cost = phones.length * tokensFor(msg, RECEIPT_TOKEN_MULTIPLIER);
   const gate = await db.runTransaction(async (tx) => {
     const ur = db.doc(`users/${school.adminUid}`); const u = await tx.get(ur);

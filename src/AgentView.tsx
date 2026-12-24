@@ -29,6 +29,7 @@ import { httpsCallable } from 'firebase/functions';
 import PaymentModal from './PaymentModal';
 import BrandLogo from './theme/BrandLogo';
 import ChamaSection from './mychama/ChamaSection';
+import FeesSummaryCard from './fees/FeesSummaryCard';
 
 type PaymentMode = 'mobile_money' | 'bank' | 'till';
 
@@ -731,6 +732,7 @@ const AgentView: React.FC = () => {
         </div>
 
         <ChamaSection role="landlord" rentPayments={rentPayments} />
+        <FeesSummaryCard mode="landlord" />
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6 mb-6 sm:mb-8">
           <div className="bg-white rounded-xl shadow-lg p-4 sm:p-6">

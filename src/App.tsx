@@ -11,6 +11,7 @@ import TenantView from './TenantView';
 import Contact from './Contact';
 import { Loader2 } from 'lucide-react';
 import Welcome from './Welcome';
+import FeesPortal from './fees/FeesPortal';
 import FAQPage from './Faq';
 import LmmxGate from './lmmx/LmmxGate';
 import LmmxApp from './lmmx/LmmxApp';
@@ -83,6 +84,7 @@ const App: React.FC = () => {
         <Route path="/auth" element={<Auth />} />
         <Route path="/signup" element={<Signup />} />
         <Route path="/faq" element={<FAQPage />} />
+          <Route path="/fees" element={<FeesPortal />} />
         <Route path="/contact" element={<Contact />} />
 
         {/* Protected Routes */}

@@ -18,6 +18,7 @@ import { SCHOOLFEE_API_KEY, makeSession, readSession } from "./auth";
 import { normalisePhone, sendStructureSms } from "./notify";
 import { createDocLink, docUrl } from "./docs";
 import { totalOwedMinor } from "./ledger";
+import { StructureData, structuresForClass } from "./structures";
 
 const fail = (code: string, message: string): Fail => ({ ok: false, code, message });
 const sha = (s: string): string => crypto.createHash("sha256").update(s).digest("hex");
@@ -25,19 +26,19 @@ type Rec = Record<string, unknown>;
 const nairobi = (ms: number): string => new Date(ms + 3 * 3_600_000).toISOString();
 const today = (ms: number): string => nairobi(ms).slice(0, 10);
 
-const variants = (e164: string): string[] => { const n = e164.slice(4); return [`+254${n}`, `254${n}`, `0${n}`]; };
+export const variants = (e164: string): string[] => { const n = e164.slice(4); return [`+254${n}`, `254${n}`, `0${n}`]; };
 
-interface Staff { uid: string; role: "schoolAdmin" | "teacherAdmin"; schoolId: string; schoolName: string; email: string | null; assignedClasses: string[]; displayName: string }
-interface Kid { studentId: string; name: string; classCode: string; schoolId: string; schoolName: string; admissionNo: string }
+export interface Staff { uid: string; role: "schoolAdmin" | "teacherAdmin"; schoolId: string; schoolName: string; email: string | null; assignedClasses: string[]; displayName: string }
+export interface Kid { studentId: string; name: string; classCode: string; schoolId: string; schoolName: string; admissionNo: string }
 
-async function findStaff(e164: string): Promise<Staff[]> {
+export async function findStaff(e164: string): Promise<Staff[]> {
   const snap = await feeDb().collection("users").where("phone", "in", variants(e164)).limit(10).get();
   return snap.docs.map((d) => ({ uid: d.id, ...(d.data() as Rec) } as Rec)).filter((u) => u.role === "schoolAdmin" || u.role === "teacherAdmin").map((u) => ({
     uid: String(u.uid), role: u.role as Staff["role"], schoolId: String(u.schoolId ?? ""), schoolName: String(u.schoolName ?? ""),
     email: typeof u.email === "string" ? u.email : null, assignedClasses: Array.isArray(u.assignedClasses) ? (u.assignedClasses as string[]) : [], displayName: String(u.displayName ?? ""),
   })).filter((s) => s.schoolId);
 }
-async function findKids(e164: string): Promise<Kid[]> {
+export async function findKids(e164: string): Promise<Kid[]> {
   const db = feeDb(); const v = variants(e164);
   const [a, b] = await Promise.all([db.collection(FEE_COL.students).where("parentPhone", "in", v).limit(20).get(), db.collection(FEE_COL.students).where("parentWhatsApp", "in", v).limit(20).get()]);
   const seen = new Map<string, Rec>();
@@ -210,8 +211,8 @@ export async function botAction(action: string, i: Rec, now = Date.now()): Promi
     }
     case "aStructures": {
       const s = staffFor(c, i.schoolId, true); if (isFail(s)) return s;
-      const snap = await db.collection(FEE_COL.structures).where("schoolId", "==", s.schoolId).where("classCode", "==", String(i.classCode ?? "")).limit(12).get();
-      return { ok: true, terms: snap.docs.map((d) => String((d.data() as Rec).termKey)).sort().reverse() };
+      const found = await structuresForClass(s.schoolId, String(i.classCode ?? ""));
+      return { ok: true, terms: found.map((d) => (d.data() as StructureData).termKey) };
     }
     case "aStructureSms": {
       const s = staffFor(c, i.schoolId, true); if (isFail(s)) return s;
@@ -251,12 +252,11 @@ async function statusFor(c: Ctx, reference: unknown): Promise<unknown> {
 }
 async function structureFor({ c, i }: { c: Ctx; i: Rec }, now: number): Promise<unknown> {
   const k = kidFor(c, i.studentId); if (isFail(k)) return k;
-  const snap = await feeDb().collection(FEE_COL.structures).where("schoolId", "==", k.schoolId).where("classCode", "==", k.classCode).limit(10).get();
-  const all = snap.docs.sort((a, b) => ((a.data() as Rec).termKey as string) < ((b.data() as Rec).termKey as string) ? 1 : -1);
-  const d = all[0]; if (!d) return fail("NO_STRUCTURE", "The school has not published fees for this class yet.");
-  const s = d.data() as { termKey: string; items: { name: string; amountMinor: number }[]; dueAt: number; updatedAt?: number; linkCode?: string; linkVer?: number };
+  const d = (await structuresForClass(k.schoolId, k.classCode))[0];
+  if (!d) return fail("NO_STRUCTURE", "The school has not published fees for this class yet.");
+  const s = d.data() as StructureData;
   let code = s.linkCode;
-  if (!code || s.linkVer !== s.updatedAt) { code = await createDocLink({ kind: "structure", schoolId: k.schoolId, termKey: s.termKey, classCode: k.classCode, items: s.items, dueAt: s.dueAt }, now); await d.ref.update({ linkCode: code, linkVer: s.updatedAt ?? null }); }
+  if (!code || s.linkVer !== s.updatedAt) { code = await createDocLink({ kind: "structure", schoolId: k.schoolId, termKey: s.termKey, classCode: s.classCode, items: s.items, dueAt: s.dueAt }, now); await d.ref.update({ linkCode: code, linkVer: s.updatedAt ?? null }); }
   return { ok: true, termKey: s.termKey, classCode: k.classCode, items: s.items, dueAt: s.dueAt, totalMinor: s.items.reduce((n, x) => n + x.amountMinor, 0), link: docUrl(code) };
 }
 export { loadSchool };

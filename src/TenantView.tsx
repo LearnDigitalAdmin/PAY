@@ -24,6 +24,7 @@ import PaymentModal from './PaymentModal';
 import BrandLogo from './theme/BrandLogo';
 import ChamaSection from './mychama/ChamaSection';
 import LeaseCard from './LeaseCard';
+import FeesSummaryCard from './fees/FeesSummaryCard';
 import LipaMosMos from './LipaMosMos';
 import { splitInvoiceOutstanding } from './mychama/calc';
 import CreditReportPanel from './CreditReport';
@@ -246,6 +247,7 @@ const TenantView: React.FC = () => {
           rentDue={splitInvoiceOutstanding(invoices).rentDue}
           billsDue={splitInvoiceOutstanding(invoices).billsDue}
         />
+        <FeesSummaryCard mode="tenant" />
 
         {/* Lipa Mdogo Mdogo: pay rent a little at a time (shown while something is owed) */}
         {(() => {
