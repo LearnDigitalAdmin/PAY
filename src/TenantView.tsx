@@ -12,6 +12,8 @@ import {
   User,
   X
 } from 'lucide-react';
+import NavDock, { jumpTo } from './nav/NavDock';
+import { House, ReceiptText, UserRound, ScrollText, Gauge, Users, GraduationCap, Banknote } from 'lucide-react';
 import { AuthService, TenantService, type Invoice, type Payment } from './Firebase';
 
 /** Payment history for every row this person holds (own ID plus the row ID of each extra unit / organisation), merged. */
@@ -170,7 +172,28 @@ const TenantView: React.FC = () => {
     .reduce((sum, payment) => sum + payment.amount, 0);
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100">
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 pb-20 md:pb-0">
+      {(() => {
+        const due = (i: Invoice) => { const d = splitInvoiceOutstanding([i]); return d.rentDue + d.billsDue; };
+        const show = (t: 'invoices' | 'payments') => { setActiveTab(t); jumpTo('nav-list'); };
+        const unpaid = invoices.filter((i) => !i.isPaid);
+        const pay = unpaid[0] ? [{ label: `Pay ${unpaid[0].billingMonth}: KES ${due(unpaid[0]).toLocaleString()}`, icon: Banknote, needsNet: true, run: () => handlePayNow(unpaid[0]) }] : [];
+        return (
+          <NavDock userKey={`tenant:${tenantData?.idNumber ?? ''}`} active="" onSignOut={handleSignOut}
+            entries={[
+              { id: 'home', label: 'Home', icon: House, run: () => window.scrollTo({ top: 0, behavior: 'smooth' }) },
+              { id: 'invoices', label: 'Invoices', icon: FileText, run: () => show('invoices') },
+              { id: 'receipts', label: 'Payments', icon: ReceiptText, run: () => show('payments') },
+              { id: 'profile', label: 'Profile', icon: UserRound, run: () => setShowProfileModal(true) },
+              { id: 'lease', label: 'Lease', icon: ScrollText, anchor: 'nav-lease', run: () => jumpTo('nav-lease') },
+              { id: 'credit', label: 'Credit report', icon: Gauge, anchor: 'nav-credit', run: () => jumpTo('nav-credit') },
+              { id: 'chama', label: 'MyChama', icon: Users, anchor: 'nav-chama', run: () => jumpTo('nav-chama') },
+              { id: 'fees', label: 'School fees', icon: GraduationCap, anchor: 'nav-fees', run: () => jumpTo('nav-fees') },
+            ]}
+            actions={pay} alerts={[]}
+            records={invoices.map((i) => ({ id: i.id, title: i.billingMonth, sub: i.isPaid ? 'Paid' : 'Unpaid', right: i.isPaid ? '' : `KES ${due(i).toLocaleString()}`, run: () => (i.isPaid ? show('invoices') : handlePayNow(i)) }))} />
+        );
+      })()}
       {/* Header */}
       <header className="bg-white shadow-sm">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
@@ -193,7 +216,7 @@ const TenantView: React.FC = () => {
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Payment Score Banner */}
-        <CreditReportPanel idNumber={String(tenantData?.idNumber ?? '')} />
+        <div id="nav-credit"><CreditReportPanel idNumber={String(tenantData?.idNumber ?? '')} /></div>
 
         {/* Summary Cards */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
@@ -241,13 +264,13 @@ const TenantView: React.FC = () => {
         </div>
 
         {/* MyChama (chama obligations next to rent; rent figures are passed in, never queried) */}
-        <LeaseCard />
-        <ChamaSection
+        <div id="nav-lease"><LeaseCard /></div>
+        <div id="nav-chama"><ChamaSection
           role="tenant"
           rentDue={splitInvoiceOutstanding(invoices).rentDue}
           billsDue={splitInvoiceOutstanding(invoices).billsDue}
-        />
-        <FeesSummaryCard mode="tenant" />
+        /></div>
+        <div id="nav-fees"><FeesSummaryCard mode="tenant" /></div>
 
         {/* Lipa Mdogo Mdogo: pay rent a little at a time (shown while something is owed) */}
         {(() => {
@@ -259,6 +282,7 @@ const TenantView: React.FC = () => {
         })()}
 
         {/* Tabs */}
+        <span id="nav-list" />
         <div className="bg-white rounded-xl shadow-md overflow-hidden">
           <div className="border-b border-gray-200">
             <div className="flex">

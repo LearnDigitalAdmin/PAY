@@ -1,6 +1,9 @@
 // AgentView.tsx - Agent Dashboard (Updated with Multiple Payment Modes)
 import { checkSafaricomPhone, phoneHint, sanitizePhoneInput, PHONE_MAX_INPUT_LENGTH } from './utils/safaricom';
 import React, { useState, useEffect } from 'react';
+import NavDock, { jumpTo } from './nav/NavDock';
+import { House, History, Landmark, Users, GraduationCap, CircleHelp, Clock } from 'lucide-react';
+import { splitInvoiceOutstanding } from './mychama/calc';
 import SettlementFields, { type SettlementType } from './SettlementFields';
 import { useNavigate } from 'react-router-dom';
 import { 
@@ -416,7 +419,29 @@ const AgentView: React.FC = () => {
   ];
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-indigo-50 to-purple-100">
+    <div className="min-h-screen bg-gradient-to-br from-indigo-50 to-purple-100 pb-20 md:pb-0">
+      {(() => {
+        const due = (i: Invoice) => { const d = splitInvoiceOutstanding([i]); return d.rentDue + d.billsDue; };
+        const top = () => window.scrollTo({ top: 0, behavior: 'smooth' });
+        const collect = () => { setShowPaymentSettings(false); setShowTerminal(true); top(); };
+        const payouts = () => { setShowTerminal(false); setShowPaymentSettings(true); top(); };
+        const unpaid = invoices.filter((i) => !i.isPaid);
+        return (
+          <NavDock userKey={`agent:${agentData?.name ?? ''}`} active={showTerminal ? 'collect' : showPaymentSettings ? 'payouts' : 'home'} onSignOut={handleSignOut}
+            entries={[
+              { id: 'home', label: 'Home', icon: House, run: () => { setShowTerminal(false); setShowPaymentSettings(false); top(); } },
+              { id: 'collect', label: 'Collect', icon: Banknote, run: collect },
+              { id: 'payments', label: 'Payments', icon: History, run: () => jumpTo('nav-payments') },
+              { id: 'payouts', label: 'Payouts', icon: Landmark, run: payouts },
+              { id: 'chama', label: 'MyChama', icon: Users, anchor: 'nav-chama', run: () => jumpTo('nav-chama') },
+              { id: 'fees', label: 'School fees', icon: GraduationCap, anchor: 'nav-fees', run: () => jumpTo('nav-fees') },
+              { id: 'help', label: 'Help', icon: CircleHelp, run: handleHelp },
+            ]}
+            actions={[{ label: 'Collect a payment', icon: Banknote, run: collect, needsNet: true }]}
+            alerts={unpaid.length ? [{ label: `${unpaid.length} unpaid invoice${unpaid.length === 1 ? '' : 's'}`, icon: Clock, run: collect }] : []}
+            records={unpaid.map((i) => ({ id: i.id, title: `Tenant ${i.tenantId}`, sub: i.billingMonth, right: `KES ${due(i).toLocaleString()}`, run: () => { setSelectedInvoice(i); setShowPaymentModal(true); } }))} />
+        );
+      })()}
       <header className="bg-white shadow-sm sticky top-0 z-10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
           <div className="flex items-center justify-between">
@@ -731,8 +756,8 @@ const AgentView: React.FC = () => {
           </div>
         </div>
 
-        <ChamaSection role="landlord" rentPayments={rentPayments} />
-        <FeesSummaryCard mode="landlord" />
+        <div id="nav-chama"><ChamaSection role="landlord" rentPayments={rentPayments} /></div>
+        <div id="nav-fees"><FeesSummaryCard mode="landlord" /></div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6 mb-6 sm:mb-8">
           <div className="bg-white rounded-xl shadow-lg p-4 sm:p-6">
@@ -774,6 +799,7 @@ const AgentView: React.FC = () => {
 
         <div className="bg-white rounded-xl shadow-lg p-4 sm:p-6">
           <h3 className="text-base sm:text-lg font-bold text-gray-900 mb-4">Recent Payments</h3>
+          <span id="nav-payments" className="scroll-mt-40" />
           <div className="overflow-x-auto -mx-4 sm:mx-0">
             <div className="inline-block min-w-full align-middle">
               <table className="min-w-full">

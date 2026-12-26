@@ -1,6 +1,7 @@
 // The standalone Lipa Mdogo Mdogo app for a tenant: Home, Pay, History, Settings. Reached after `lmmx_tenant_link` (see LmmxGate).
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { House, Banknote, Wallet, History, Settings } from 'lucide-react';
 import { AuthService, auth } from '../Firebase';
 import type { TenantSummaryOut } from './contract';
 import { LmmxApiError, errorMessage, isMock, lmmx } from './api';
@@ -16,6 +17,7 @@ import { Alert, Btn, Card, Spinner } from './ui';
 
 type Tab = 'home' | 'pay' | 'money' | 'history' | 'settings';
 const TABS: Tab[] = ['home', 'pay', 'money', 'history', 'settings'];
+const ICONS = { home: House, pay: Banknote, money: Wallet, history: History, settings: Settings };
 
 export default function LmmxApp({ demo = false }: { demo?: boolean }) {
   const navigate = useNavigate();
@@ -40,16 +42,18 @@ export default function LmmxApp({ demo = false }: { demo?: boolean }) {
   const defaultPhone = auth.currentUser?.phoneNumber ? `0${auth.currentUser.phoneNumber.replace(/^\+254/, '')}` : '';
 
   return (
-    <main className="min-h-screen bg-gradient-to-br from-green-50 to-emerald-100 pb-10">
+    <main className="min-h-screen bg-gradient-to-br from-green-50 to-emerald-100 pb-24 md:pb-10">
       <header className="bg-white shadow-sm">
         <div className="max-w-xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div><h1 className="text-lg font-bold text-gray-900">{S.brand}</h1><p className="text-xs text-gray-600">{S.tagline}</p></div>
           {!demo && <Btn tone="ghost" onClick={signOut}>{S.signOut}</Btn>}
         </div>
-        <nav className="max-w-xl mx-auto px-2 flex" aria-label={S.brand}>
+        <nav className="fixed inset-x-0 bottom-0 z-40 flex border-t border-gray-200 bg-white pb-[env(safe-area-inset-bottom,0px)] md:static md:mx-auto md:max-w-xl md:border-0 md:px-2 md:pb-0" aria-label={S.brand}>
           {TABS.map((t) => (
             <button key={t} type="button" onClick={() => setTab(t)} aria-current={tab === t ? 'page' : undefined}
-              className={`flex-1 min-h-11 px-2 py-2 text-sm font-semibold border-b-4 ${tab === t ? 'border-green-600 text-green-800' : 'border-transparent text-gray-600'}`}>{S.tabs[t]}</button>
+              className={`flex h-16 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-semibold md:h-auto md:min-h-11 md:border-b-4 md:py-2 md:text-sm ${tab === t ? 'border-green-600 text-green-800' : 'border-transparent text-gray-600'}`}>
+              {(() => { const Icon = ICONS[t]; return <Icon className="h-5 w-5 md:hidden" aria-hidden="true" />; })()}{S.tabs[t]}
+            </button>
           ))}
         </nav>
       </header>
