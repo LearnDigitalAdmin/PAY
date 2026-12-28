@@ -12,7 +12,6 @@
 import * as crypto from "crypto";
 import axios from "axios";
 import { PAYSTACK_API_BASE, PAYSTACK_SECRET_KEY } from "../desk/paystack";
-import { getOrCreateFlatSplit } from "../desk/split";
 import { checkSafaricomPhone } from "../phone/safaricom";
 import { alertOps } from "../lmm/alert";
 import { FEE_COL, feeDb } from "./db";
@@ -191,16 +190,21 @@ export async function startForStudent(i: { schoolId: string; studentId: string; 
     if (e instanceof FeeMathError) return fail("BAD_AMOUNT", e.message);
     throw e;
   }
-  const splitCode = await getOrCreateFlatSplit([{ subaccount: state.subaccount, amountMinor: q.schoolNetMinor }], "schoolfee", q.chargeMinor);
+  // Inline split, school bears Paystack's REAL fee. Our flat share is the service fee only, so our share can never drop
+  // below zero ("Merchant share cannot be lower than zero", seen when our fee ESTIMATE came in under Paystack's figure on
+  // small payments). school receives = charge - ours - real fee, i.e. the quoted schoolNetMinor when the estimate holds.
+  // At least 1 cent: a zero transaction_charge could fall back to the subaccount's own percentage.
+  const transactionCharge = Math.max(1, q.serviceFeeMinor);
   const reference = `${PAY_REF_PREFIX}${schoolId}_${now.toString(36)}${crypto.randomBytes(3).toString("hex")}`.slice(0, 60);
   await db.doc(`${FEE_COL.payments}/${reference}`).create({
     reference, schoolId, studentId, payerPhone, status: "initiating", createdAt: now, initiatedBy: i.by,
-    feeMinor: q.feeMinor, parentSharePct: q.parentSharePct, rates, subaccount: state.subaccount, splitCode,
+    feeMinor: q.feeMinor, parentSharePct: q.parentSharePct, rates, subaccount: state.subaccount, transactionChargeMinor: transactionCharge,
     serviceFeeMinor: q.serviceFeeMinor, parentExtraMinor: q.parentExtraMinor, chargeMinor: q.chargeMinor, schoolNetMinor: q.schoolNetMinor, platformNetMinor: q.platformNetMinor,
   });
   try {
     const res = await axios.post(`${PAYSTACK_API_BASE}/charge`, {
-      email: `schoolfee.${schoolId}@samuhia.co.ke`, amount: q.chargeMinor, currency: "KES", reference, split_code: splitCode,
+      email: `schoolfee.${schoolId}@samuhia.co.ke`, amount: q.chargeMinor, currency: "KES", reference,
+      subaccount: state.subaccount, transaction_charge: transactionCharge, bearer: "subaccount",
       mobile_money: { phone: payerPhone, provider: "mpesa" },
       metadata: { chargeType: "school_fee", schoolId, studentId, feeMinor: q.feeMinor },
     }, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, "Content-Type": "application/json" }, timeout: 30_000 });

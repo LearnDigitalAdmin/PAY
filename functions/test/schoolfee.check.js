@@ -88,13 +88,21 @@ ok("pay: wrong first name twice flags Desk; no money moves", async () => {
   assert.strictEqual((await S.startPayment({ challenge: r.challenge, confirmName: "Amani", phone: PHONE })).code, "FLAGGED"); // locked once flagged
   assert.strictEqual(reg.list("desk_requests").length, 1); assert.strictEqual(charges.size, 0);
 });
-ok("pay: full balance, parent pays all: server-computed quote and flat split to the school", async () => {
+ok("pay: full balance, parent pays all: server-computed quote and inline split to the school", async () => {
   seed(); const r = await S.resolvePayer({ payCode: CODE, admissionNo: "1042", payerPhone: PHONE });
   const p = await S.startPayment({ challenge: r.challenge, confirmName: " amani ", phone: PHONE });
   assert.ok(p.ok, JSON.stringify(p)); assert.strictEqual(p.feeMinor, KES(10000)); assert.strictEqual(p.chargeMinor, KES(10178)); assert.strictEqual(p.balanceMinor, 0);
-  const c = charges.get(p.reference); assert.strictEqual(c.amount, KES(10178)); assert.ok(c.body.split_code);
-  assert.strictEqual(splits[0].type, "flat"); assert.strictEqual(splits[0].subaccounts[0].subaccount, "ACCT_abc"); assert.strictEqual(splits[0].subaccounts[0].share, KES(10000));
+  const c = charges.get(p.reference); assert.strictEqual(c.amount, KES(10178)); assert.strictEqual(c.body.split_code, undefined);
+  assert.strictEqual(splits.length, 0);
+  assert.strictEqual(c.body.subaccount, "ACCT_abc"); assert.strictEqual(c.body.bearer, "subaccount"); assert.strictEqual(c.body.transaction_charge, KES(25));
   assert.strictEqual(reg.read(`feePayments/${p.reference}`).status, "pending");
+});
+ok("pay: a small payment with the school paying the cost never leaves our share negative", async () => {
+  seed({ share: 0 }); const r = await S.resolvePayer({ payCode: CODE, admissionNo: "1042", payerPhone: PHONE });
+  const p = await S.startPayment({ challenge: r.challenge, confirmName: "Amani", phone: PHONE, amountMinor: KES(50) });
+  assert.ok(p.ok, JSON.stringify(p));
+  const b = charges.get(p.reference).body;
+  assert.strictEqual(b.transaction_charge, 13); assert.strictEqual(b.bearer, "subaccount"); assert.ok(b.transaction_charge < b.amount);
 });
 ok("pay: callers cannot choose the money. Over-balance and tiny amounts are refused", async () => {
   seed(); const r = await S.resolvePayer({ payCode: CODE, admissionNo: "1042", payerPhone: PHONE });
