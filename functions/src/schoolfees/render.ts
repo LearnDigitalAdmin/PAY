@@ -59,7 +59,7 @@ const page = (b: Brand, title: string, body: string): string =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)}</title><style>${CSS(okColour(b.accent) ? b.accent : DEFAULT_ACCENT)}</style></head><body><div class="pg">${header(b)}${body}${footer(b)}</div></body></html>`;
 
 export interface ReceiptView {
-  receiptNo: string; verifyCode: string; paidAt: number; studentName: string; admissionNo: string; classCode: string; amountMinor: number; parentExtraMinor: number;
+  receiptNo: string; verifyCode: string; paidAt: number; methodLabel?: string; studentName: string; admissionNo: string; classCode: string; amountMinor: number; parentExtraMinor: number;
   chargedMinor: number; allocations: { name: string; appliedMinor: number }[]; creditAddedMinor: number; balanceAfterMinor: number; payerPhoneLast4: string;
 }
 export function receiptHtml(b: Brand, r: ReceiptView, qrSvg: string): string {
@@ -67,7 +67,7 @@ export function receiptHtml(b: Brand, r: ReceiptView, qrSvg: string): string {
     + (r.creditAddedMinor > 0 ? `<tr><td>Credit kept on account</td><td class="r">${kes(r.creditAddedMinor)}</td></tr>` : "");
   return page(b, `Receipt ${r.receiptNo}`, `
 <div class="ttl"><h2>Fee receipt</h2><div class="no">No. <b>${esc(r.receiptNo)}</b><br>${esc(date(r.paidAt))}, ${esc(time(r.paidAt))}</div></div>
-<div class="box kv"><div><span>Student</span><b>${esc(r.studentName)}</b></div><div><span>Admission no.</span>${esc(r.admissionNo)}</div><div><span>Class</span>${esc(r.classCode)}</div><div><span>Paid from</span>M-PESA ending ${esc(r.payerPhoneLast4)}</div></div>
+<div class="box kv"><div><span>Student</span><b>${esc(r.studentName)}</b></div><div><span>Admission no.</span>${esc(r.admissionNo)}</div><div><span>Class</span>${esc(r.classCode)}</div><div><span>Paid by</span>${r.methodLabel ? esc(r.methodLabel) : `M-PESA ending ${esc(r.payerPhoneLast4)}`}</div></div>
 <table><thead><tr><th>Paid towards</th><th class="r">Amount</th></tr></thead><tbody>${rows}<tr class="t"><td>Total applied to fees</td><td class="r">${kes(r.amountMinor)}</td></tr></tbody></table>
 ${r.parentExtraMinor > 0 ? `<p class="note">Transaction cost paid by the payer: ${kes(r.parentExtraMinor)} (total charged ${kes(r.chargedMinor)}).</p>` : ""}
 <div class="box row2" style="margin-top:12px"><div><span class="note">Balance after this payment</span><div class="big">${kes(r.balanceAfterMinor)}</div></div>
@@ -138,7 +138,7 @@ export function structureHtml(b: Brand, s: StructureView): string {
 <div class="fs-t"><h2>Fee structure${s.year ? ` ${esc(s.year)}` : ""}</h2><p><span>${esc(s.classCode)}</span></p></div>
 <div class="fs-hero"><div><small>${esc(s.termLabel)} fees</small><b>${kes(total)}</b></div><div><small>Due by</small><b>${esc(date(s.dueAt))}</b></div></div>
 ${table}${pay}
-<ul class="notes"><li>Part-payments are welcome. Each payment clears the oldest fee first.</li><li>Individual charges or waivers may differ. Your child's balance on WhatsApp is the exact figure.</li>${s.payCode && s.parentPaysCost ? "<li>A transaction cost may be added to online payments.</li>" : ""}<li>Keep your receipt. Every receipt can be checked online with its QR code.</li></ul>
+<ul class="notes"><li>Part-payments are welcome. Each payment is applied in the order set by the school.</li><li>Individual charges or waivers may differ. Your child's balance on WhatsApp is the exact figure.</li>${s.payCode && s.parentPaysCost ? "<li>A transaction cost may be added to online payments.</li>" : ""}<li>Keep your receipt. Every receipt can be checked online with its QR code.</li></ul>
 <div class="sign"><div>Head Teacher / Principal</div><div>Bursar</div><div class="stamp">Official stamp</div></div>`);
 }
 

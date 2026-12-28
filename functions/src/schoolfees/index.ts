@@ -7,7 +7,8 @@ import { JOB_QUEUE } from "../scheduler/jobOptions";
 import { checkSafaricomPhone } from "../phone/safaricom";
 import { paymentStatus, resolvePayer, startForStudent, startPayment, verifyReceipt } from "./service";
 import { botAction } from "./bot";
-import { processFeeNotifications, sendStructureSms } from "./notify";
+import { processFeeNotifications, processNotification, sendStructureSms } from "./notify";
+import { FEE_COL, feeDb } from "./db";
 
 export { schoolDocLink } from "./docs";
 
@@ -36,6 +37,14 @@ export const schoolFeeApi = onRequest(
           return;
         }
         case "adminStructureSms": res.json(await sendStructureSms({ schoolId: String(body.schoolId ?? ""), classCode: String(body.classCode ?? ""), termKey: String(body.termKey ?? ""), requestedBy: String(body.requestedBy ?? "") })); return;
+        // A queued receipt notification, sent now instead of at the next 10-minute job.
+        case "adminNotify": {
+          const id = String(body.notificationId ?? "");
+          if (!/^[A-Za-z0-9_-]{8,120}$/.test(id) || (await feeDb().doc(`${FEE_COL.notifications}/${id}`).get()).get("schoolId") !== body.schoolId) { res.json({ ok: false, code: "NOT_FOUND" }); return; }
+          const out = await processNotification(id);
+          res.json({ ok: out === "sent", status: out });
+          return;
+        }
         default:
           if (BOT_ACTIONS.has(String(body.action))) { res.json(await botAction(String(body.action), body)); return; }
           res.status(400).json({ ok: false, code: "ACTION", message: "Unknown action." });

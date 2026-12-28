@@ -28,15 +28,31 @@ const today = (ms: number): string => nairobi(ms).slice(0, 10);
 
 export const variants = (e164: string): string[] => { const n = e164.slice(4); return [`+254${n}`, `254${n}`, `0${n}`]; };
 
-export interface Staff { uid: string; role: "schoolAdmin" | "teacherAdmin"; schoolId: string; schoolName: string; email: string | null; assignedClasses: string[]; displayName: string }
+export interface Staff { uid: string; role: "schoolAdmin" | "teacherAdmin"; schoolId: string; schoolName: string; email: string | null; assignedClasses: string[]; displayName: string; bursar?: boolean }
 export interface Kid { studentId: string; name: string; classCode: string; schoolId: string; schoolName: string; admissionNo: string }
+
+/**
+ * A user record as fee staff, or null. A bursar counts only while the school admin's approval stands (`schoolStaff`, written
+ * by Register's server). Every admin action here is a fee action, so an approved bursar acts as `schoolAdmin`, flagged.
+ */
+export async function toStaff(uid: string, u: Rec, email: string | null): Promise<Staff | null> {
+  const schoolId = String(u.schoolId ?? "");
+  if (!schoolId || (u.role !== "schoolAdmin" && u.role !== "teacherAdmin" && u.role !== "bursar")) return null;
+  const bursar = u.role === "bursar";
+  if (bursar) {
+    const list = (await feeDb().doc(`schoolStaff/${schoolId}`).get()).data()?.bursarUids as string[] | undefined;
+    if (!list?.includes(uid)) return null;
+  }
+  return {
+    uid, role: bursar ? "schoolAdmin" : (u.role as Staff["role"]), schoolId, schoolName: String(u.schoolName ?? ""), email,
+    assignedClasses: Array.isArray(u.assignedClasses) ? (u.assignedClasses as string[]) : [], displayName: String(u.displayName ?? ""), ...(bursar ? { bursar } : {}),
+  };
+}
 
 export async function findStaff(e164: string): Promise<Staff[]> {
   const snap = await feeDb().collection("users").where("phone", "in", variants(e164)).limit(10).get();
-  return snap.docs.map((d) => ({ uid: d.id, ...(d.data() as Rec) } as Rec)).filter((u) => u.role === "schoolAdmin" || u.role === "teacherAdmin").map((u) => ({
-    uid: String(u.uid), role: u.role as Staff["role"], schoolId: String(u.schoolId ?? ""), schoolName: String(u.schoolName ?? ""),
-    email: typeof u.email === "string" ? u.email : null, assignedClasses: Array.isArray(u.assignedClasses) ? (u.assignedClasses as string[]) : [], displayName: String(u.displayName ?? ""),
-  })).filter((s) => s.schoolId);
+  const all = await Promise.all(snap.docs.map((d) => { const u = d.data() as Rec; return toStaff(d.id, u, typeof u.email === "string" ? u.email : null); }));
+  return all.filter((s): s is Staff => !!s);
 }
 export async function findKids(e164: string): Promise<Kid[]> {
   const db = feeDb(); const v = variants(e164);
@@ -51,7 +67,7 @@ export async function findKids(e164: string): Promise<Kid[]> {
   return out;
 }
 const summary = (staff: Staff[], kids: Kid[]) => ({
-  staff: staff.map((s) => ({ role: s.role, schoolId: s.schoolId, schoolName: s.schoolName, name: s.displayName })),
+  staff: staff.map((s) => ({ role: s.role, schoolId: s.schoolId, schoolName: s.schoolName, name: s.displayName, ...(s.bursar ? { bursar: true } : {}) })),
   children: kids.map((k) => ({ studentId: k.studentId, name: k.name, classCode: k.classCode, schoolName: k.schoolName })),
 });
 

@@ -35,7 +35,7 @@ export type Tx = FirebaseFirestore.Transaction;
 export async function processNotification(reference: string, now = Date.now()): Promise<"sent" | "held" | "skipped" | "failed"> {
   const db = feeDb();
   const nref = db.doc(`${FEE_COL.notifications}/${reference}`);
-  const n0 = (await nref.get()).data() as { status?: string; receiptNo?: string; schoolId?: string; studentId?: string; to?: string; createdAt?: number; linkCode?: string } | undefined;
+  const n0 = (await nref.get()).data() as { status?: string; receiptNo?: string; schoolId?: string; studentId?: string; to?: string; createdAt?: number; linkCode?: string; adminAlert?: boolean } | undefined;
   if (!n0 || (n0.status !== "queued" && n0.status !== "held_tokens")) return "skipped";
   if (n0.status === "held_tokens" && now - Number(n0.createdAt) > HELD_MAX_AGE_MS) { await nref.update({ status: "expired" }); return "skipped"; }
 
@@ -51,7 +51,7 @@ export async function processNotification(reference: string, now = Date.now()): 
   const parentMsg = `${sch}: KES ${(r.amountMinor / 100).toLocaleString("en-KE")} received for ${firstName(r.studentName)}. Balance ${kes(r.balanceAfterMinor)}. Receipt: ${docUrl(code)}${r.balanceAfterMinor > 0 ? ` Pay balance on WhatsApp: ${WHATSAPP_SHORT}` : ""}`;
   const adminMsg = `Fee received ${kes(r.amountMinor)}: ${short(r.studentName, 24)}${st?.classCode ? ` (${st.classCode})` : ""}. Receipt ${r.receiptNo}.`;
   const parents = [...new Set([n0.to, st?.parentPhone, st?.parentWhatsApp].map((p) => normalisePhone(p)).filter((p): p is string => !!p))];
-  const adminTo = normalisePhone(school.adminPhone || school.phone);
+  const adminTo = n0.adminAlert === false ? null : normalisePhone(school.adminPhone || school.phone); // false: a receipt re-send
   const cost = parents.length * tokensFor(parentMsg, RECEIPT_TOKEN_MULTIPLIER) + (adminTo ? tokensFor(adminMsg, 1) : 0);
 
   const claimed = await db.runTransaction(async (tx) => {

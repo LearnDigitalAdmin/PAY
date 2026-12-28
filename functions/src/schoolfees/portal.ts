@@ -11,7 +11,7 @@ import { BUNDLE_SECRETS } from "../secretsBundle";
 import { deskDb } from "../desk/db";
 import { checkSafaricomPhone } from "../phone/safaricom";
 import { FEE_COL, feeDb } from "./db";
-import { Kid, Staff, findKids, findStaff, variants } from "./bot";
+import { Kid, Staff, findKids, findStaff, toStaff, variants } from "./bot";
 import { checkPayCode } from "./payCode";
 import { Charge, chargesToItems, normaliseAdmissionNo, paymentStatus, previewForStudent, rateOk, startForStudent } from "./service";
 import { raiseFeeFlag } from "./flags";
@@ -45,7 +45,8 @@ async function staffFor(w: Who): Promise<Staff[]> {
     const snap = await feeDb().collection("users").where("email", "==", w.email).limit(5).get();
     for (const d of snap.docs) {
       const u = d.data() as Rec;
-      if ((u.role === "schoolAdmin" || u.role === "teacherAdmin") && u.schoolId) byEmail.push({ uid: d.id, role: u.role as Staff["role"], schoolId: String(u.schoolId), schoolName: String(u.schoolName ?? ""), email: w.email, assignedClasses: Array.isArray(u.assignedClasses) ? (u.assignedClasses as string[]) : [], displayName: String(u.displayName ?? "") });
+      const s = await toStaff(d.id, u, w.email);
+      if (s) byEmail.push(s);
     }
   }
   const seen = new Set<string>();

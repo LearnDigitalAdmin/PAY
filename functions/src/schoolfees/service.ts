@@ -41,7 +41,7 @@ export interface SchoolDoc { name?: string; supportAgents?: Record<string, unkno
 interface SettingsDoc { parentSharePct?: unknown; payCode?: unknown }
 interface SettlementDoc { subaccountCode?: unknown; status?: unknown; holdUntil?: unknown }
 export interface StudentDoc { name?: string; schoolId?: string; admissionNo?: string; classCode?: string; archived?: boolean }
-export interface Charge { name: string; termKey: string; amountMinor: number; paidMinor: number; balanceMinor: number; dueAt: number; source: string }
+export interface Charge { name: string; termKey: string; amountMinor: number; paidMinor: number; balanceMinor: number; dueAt: number; source: string; rank?: number }
 interface AccountDoc { charges?: Record<string, Charge>; creditMinor?: number; owedMinor?: number; paidMinor?: number }
 
 export async function loadRates(): Promise<FeeRates> {
@@ -239,7 +239,7 @@ export async function previewForStudent(i: { schoolId: string; studentId: string
 }
 
 export function chargesToItems(charges: Record<string, Charge> | undefined): OwedItem[] {
-  return Object.entries(charges ?? {}).map(([id, c]) => ({ id, dueAt: Number(c.dueAt) || 0, balanceMinor: Math.max(0, Number(c.balanceMinor) || 0) }));
+  return Object.entries(charges ?? {}).map(([id, c]) => ({ id, dueAt: Number(c.dueAt) || 0, rank: c.rank, balanceMinor: Math.max(0, Number(c.balanceMinor) || 0) }));
 }
 
 export async function paymentStatus(reference: unknown): Promise<Fail | { ok: true; status: string; receiptNo: string | null; chargeMinor: number }> {
@@ -301,7 +301,7 @@ export async function settleFeePayment(reference: string, webhookAmount: number,
         const nb = new Date(now + 3 * 3_600_000).toISOString(); const dayKey = nb.slice(0, 10), monthKey = nb.slice(0, 7);
         const rcpt = {
           receiptNo, verifyCode: rand(8), reference, schoolId: p.schoolId, schoolName: (sch.data() as SchoolDoc | undefined)?.name ?? "", studentId: p.studentId,
-          studentName: (st.data() as StudentDoc | undefined)?.name ?? "", admissionNo: (st.data() as StudentDoc | undefined)?.admissionNo ?? "",
+          studentName: (st.data() as StudentDoc | undefined)?.name ?? "", admissionNo: (st.data() as StudentDoc | undefined)?.admissionNo ?? "", classCode: (st.data() as StudentDoc | undefined)?.classCode ?? "",
           amountMinor: p.feeMinor, parentExtraMinor: p.parentExtraMinor, chargedMinor: p.chargeMinor, allocations: r.allocations.map((a) => ({ itemId: a.itemId, name: charges[a.itemId]?.name ?? "", appliedMinor: a.appliedMinor })),
           creditAddedMinor: r.creditMinor, balanceAfterMinor: owed, payerPhoneLast4: p.payerPhone.slice(-4), paidAt: now, dayKey, monthKey,
         };
