@@ -2,6 +2,7 @@
  * Short links and PDFs for school documents. A receipt or fee structure is rendered to a PDF with the same headless-Chromium stack
  * the PMS documents use, the first time its link is opened, then kept in Storage. Links look like pay.samuhia.co.ke/s/<code>;
  * receipts also verify at pay.samuhia.co.ke/v/<receiptNo>.<verifyCode> (this is what the receipt's QR code opens).
+ * A fee structure shows the whole year, so its stored PDF is keyed by content and renews when any published term changes.
  */
 import * as crypto from "crypto";
 import * as admin from "firebase-admin";
@@ -12,8 +13,9 @@ import { deskDb } from "../desk/db";
 import { htmlToPdfOnce } from "../compliance/pdf";
 import { FEE_COL, feeDb } from "./db";
 import { ALPHABET } from "./payCode";
-import { Brand, makeBrand, okLogo, receiptHtml, structureHtml, verifyHtml } from "./render";
+import { Brand, WHATSAPP_NUMBER, makeBrand, okLogo, receiptHtml, structureHtml, verifyHtml } from "./render";
 import { verifyReceipt } from "./service";
+import { StructureData, structuresForClass } from "./structures";
 
 export const LINKS_COL = "schoolDocLinks";
 export const PUBLIC_BASE = "https://pay.samuhia.co.ke";
@@ -53,20 +55,36 @@ export async function renderLinkHtml(link: DocLink): Promise<string | null> {
     if (!r || r.schoolId !== link.schoolId) return null;
     return receiptHtml(brand, r, await qr(`${PUBLIC_BASE}/v/${r.receiptNo}.${r.verifyCode}`));
   }
-  const settings = (await db.doc(`${FEE_COL.settings}/${link.schoolId}`).get()).data() as { payCode?: string } | undefined;
+  const settings = (await db.doc(`${FEE_COL.settings}/${link.schoolId}`).get()).data() as { payCode?: string; parentSharePct?: number } | undefined;
   const wa = ((await db.doc(`${FEE_COL.config}/fees`).get()).data() as { whatsappNumber?: string } | undefined)?.whatsappNumber;
   const [year, t] = link.termKey.split("_");
-  return structureHtml(brand, { termLabel: `${t.replace("T", "Term ")} ${year}`, classCode: link.classCode, items: link.items, dueAt: link.dueAt, payCode: settings?.payCode, whatsapp: typeof wa === "string" ? wa.slice(0, 20) : undefined });
+  const whatsapp = typeof wa === "string" && wa ? wa.slice(0, 20) : WHATSAPP_NUMBER;
+  // The other terms of the same year: published ones only, so a school's drafts never reach parents.
+  const others = (await structuresForClass(link.schoolId, link.classCode, undefined, true))
+    .map((d) => d.data() as StructureData)
+    .filter((x) => x.termKey !== link.termKey && x.termKey.startsWith(`${year}_`))
+    .map((x) => ({ term: Number(x.termKey.slice(-1)), items: x.items, dueAt: x.dueAt }));
+  const digits = whatsapp.replace(/\D/g, "").replace(/^0/, "254");
+  return structureHtml(brand, {
+    termLabel: `${t.replace("T", "Term ")} ${year}`, termNo: Number(t.slice(1)), year, others, classCode: link.classCode, items: link.items, dueAt: link.dueAt,
+    payCode: settings?.payCode, whatsapp, parentPaysCost: (settings?.parentSharePct ?? 0) > 0,
+    qrSvg: settings?.payCode ? await qr(`https://wa.me/${digits}`) : undefined,
+  });
 }
 
 export async function getPdf(code: string): Promise<Buffer | null> {
-  const file = admin.storage().bucket().file(`schoolfees/${code}.pdf`);
-  if ((await file.exists())[0]) return (await file.download())[0];
-  const ref = deskDb().collection(LINKS_COL).doc(code);
-  const link = (await ref.get()).data() as (DocLink & { createdAt?: number }) | undefined;
+  const bucket = admin.storage().bucket();
+  const link = (await deskDb().collection(LINKS_COL).doc(code).get()).data() as (DocLink & { createdAt?: number }) | undefined;
   if (!link) return null;
+  // A receipt never changes, so it is served straight from Storage. A structure is checked against today's published terms.
+  let file = bucket.file(`schoolfees/${code}.pdf`);
+  if (link.kind === "receipt" && (await file.exists())[0]) return (await file.download())[0];
   const html = await renderLinkHtml(link);
   if (!html) return null;
+  if (link.kind === "structure") {
+    file = bucket.file(`schoolfees/${code}-${crypto.createHash("sha256").update(html).digest("hex").slice(0, 16)}.pdf`);
+    if ((await file.exists())[0]) return (await file.download())[0];
+  }
   const pdf = await htmlToPdfOnce(html, "Shule Yangu by MyRegister · a Samuhia product", "Page");
   await file.save(pdf, { contentType: "application/pdf", resumable: false }).catch((e) => console.error("pdf cache", (e as Error).message));
   return pdf;

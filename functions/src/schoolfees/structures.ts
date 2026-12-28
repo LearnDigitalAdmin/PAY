@@ -5,7 +5,7 @@ import { classesOfLevel, levelOf } from "./levels";
 
 export interface ClassStructure { classes: string[]; levels: string[] }
 export type StructureSnap = admin.firestore.QueryDocumentSnapshot;
-export interface StructureData { schoolId: string; termKey: string; classCode: string; items: { name: string; amountMinor: number }[]; dueAt: number; updatedAt?: number; linkCode?: string; linkVer?: number | null }
+export interface StructureData { schoolId: string; termKey: string; classCode: string; items: { name: string; amountMinor: number }[]; dueAt: number; updatedAt?: number; publishedAt?: number | null; linkCode?: string; linkVer?: number | null }
 
 export async function classStructureOf(schoolId: string): Promise<ClassStructure> {
   const d = (await feeDb().doc(`classStructures/${schoolId}`).get()).data() as Partial<ClassStructure> | undefined;
@@ -13,7 +13,7 @@ export async function classStructureOf(schoolId: string): Promise<ClassStructure
 }
 
 /** One structure per term for a class: its own if it has one, otherwise its level's. Newest term first. */
-export async function structuresForClass(schoolId: string, classCode: string, cs?: ClassStructure): Promise<StructureSnap[]> {
+export async function structuresForClass(schoolId: string, classCode: string, cs?: ClassStructure, publishedOnly = false): Promise<StructureSnap[]> {
   const s = cs ?? await classStructureOf(schoolId);
   const lv = levelOf(classCode, s.levels);
   const wanted = [classCode, ...(lv && lv !== classCode ? [lv] : [])];
@@ -21,6 +21,7 @@ export async function structuresForClass(schoolId: string, classCode: string, cs
   const byTerm = new Map<string, StructureSnap>();
   for (const d of docs) {
     const x = d.data() as StructureData;
+    if (publishedOnly && !x.publishedAt) continue;
     const cur = byTerm.get(x.termKey);
     if (!cur || x.classCode === classCode) byTerm.set(x.termKey, d);
   }

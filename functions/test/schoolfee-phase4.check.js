@@ -53,6 +53,13 @@ ok("documents: everything a school types is escaped; bad colour and logo fall ba
   assert.ok(!html.includes("<script>") && !html.includes("<i>Amani") && !html.includes("<img src=x"));
   assert.ok(html.includes("&lt;script&gt;")); assert.ok(html.includes("SYR-2701-ABCDEF") && html.includes("ABCD2345"));
 });
+ok("documents: fee structure shows the year by term, matches items by name and marks unpublished terms", () => {
+  const h = R.structureHtml(R.makeBrand("Greenfield Primary", {}), { termLabel: "Term 2 2027", termNo: 2, year: "2027", classCode: "Grade 4",
+    items: [{ name: "Tuition", amountMinor: KES(8000) }], dueAt: Date.UTC(2027, 4, 3),
+    others: [{ term: 1, items: [{ name: "tuition ", amountMinor: KES(7000) }, { name: "Exams<b>", amountMinor: KES(500) }], dueAt: Date.UTC(2027, 0, 4) }] });
+  assert.strictEqual((h.match(/<td>Tuition<\/td>|<td>tuition<\/td>/g) || []).length, 1);
+  assert.ok(h.includes(">15,000<") && h.includes(">15,500<") && h.includes("Total so far") && h.includes("To be advised") && h.includes("Exams&lt;b&gt;"));
+});
 ok("documents: header uses the school logo when valid, a designed monogram when not; footer carries the Samuhia products", () => {
   const png = "data:image/png;base64,iVBORw0KGgo=";
   assert.ok(R.receiptHtml(R.makeBrand("Greenfield Primary", { accent: "#112233" }, png), { receiptNo: "SYR-2701-ABCDEF", verifyCode: "ABCD2345", paidAt: 1, studentName: "A", admissionNo: "1", classCode: "4A", amountMinor: 100, parentExtraMinor: 0, chargedMinor: 100, allocations: [], creditAddedMinor: 0, balanceAfterMinor: 0, payerPhoneLast4: "1" }, "").includes(`class="lg"`));

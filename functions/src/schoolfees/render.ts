@@ -75,15 +75,71 @@ ${r.parentExtraMinor > 0 ? `<p class="note">Transaction cost paid by the payer: 
 <p class="note">This receipt is valid only when it verifies online. Check at pay.samuhia.co.ke/v/${esc(r.receiptNo)}.${esc(r.verifyCode)}</p>`);
 }
 
-export interface StructureView { termLabel: string; classCode: string; items: { name: string; amountMinor: number }[]; dueAt: number; payCode?: string; whatsapp?: string }
+export interface FeeLine { name: string; amountMinor: number }
+export interface TermFees { term: number; items: FeeLine[]; dueAt: number }
+export interface StructureView {
+  termLabel: string; classCode: string; items: FeeLine[]; dueAt: number; payCode?: string; whatsapp?: string;
+  /** The term this link is about (1 to 3) and the year's OTHER published terms. */
+  termNo?: number; year?: string; others?: TermFees[];
+  /** QR code (SVG) that opens the WhatsApp bot, and whether the school passes any transaction cost to the payer. */
+  qrSvg?: string; parentPaysCost?: boolean;
+}
+
+const num = (minor: number): string => kes(minor).slice(4);
+const sum = (l: FeeLine[]): number => l.reduce((n, i) => n + i.amountMinor, 0);
+
+/** One row per fee item across the terms, matched by name (ignoring case), in the order first seen. */
+export function feeMatrix(terms: TermFees[]): { name: string; amounts: (number | null)[] }[] {
+  const rows = new Map<string, { name: string; amounts: (number | null)[] }>();
+  for (const t of terms) for (const i of t.items) {
+    const key = i.name.trim().toLowerCase();
+    let row = rows.get(key);
+    if (!row) rows.set(key, row = { name: i.name.trim(), amounts: [null, null, null] });
+    row.amounts[t.term - 1] = (row.amounts[t.term - 1] ?? 0) + i.amountMinor;
+  }
+  return [...rows.values()];
+}
+
+const FS_CSS = (a: string) => `.fs-t{text-align:center;margin:14px 0 10px}.fs-t h2{margin:0;font-size:18px;letter-spacing:2px;color:#0d1117;text-transform:uppercase}
+.fs-t p{margin:6px 0 0}.fs-t span{display:inline-block;padding:3px 14px;border-radius:20px;background:${a}1a;color:#0d1117;font-weight:700;font-size:12px}
+.fs-hero{display:flex;justify-content:space-between;gap:12px;background:${a};color:#fff;border-radius:10px;padding:12px 16px;margin-bottom:12px}
+.fs-hero small{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.8px;opacity:.9}.fs-hero b{font-size:22px}.fs-hero div+div{text-align:right}
+.fs th:first-child{width:30%}.fs table{border:1px solid #dde4e0;font-variant-numeric:tabular-nums}.fs th,.fs td{border-right:1px solid #e6ece9}.fs th.r,.fs td.r{white-space:nowrap}
+.fs tbody tr:nth-child(even) td{background:#f7f9f8}.fs tbody tr td.now,.fs tr.t td.now{background:${a}1a}.fs th.now{box-shadow:inset 0 -4px 0 rgba(0,0,0,.28)}
+.fs tr.due td{font-size:10.5px;color:#5a6a74;border-top:1px solid #dde4e0}.cur{font-size:10px;color:#5a6a74;text-align:right;margin:0 0 4px}
+.pay{display:flex;gap:14px;border:2px solid ${a};border-radius:10px;padding:12px 14px;margin-top:14px;page-break-inside:avoid}.pay h3{margin:0 0 4px;font-size:13px}
+.pay ol{margin:0;padding-left:16px}.pay .qr{text-align:center;font-size:9.5px;color:#5a6a74;height:auto}.code{font-size:15px;letter-spacing:1.5px}
+.notes{margin:12px 0 0;padding-left:16px;font-size:10.5px;color:#5a6a74}
+.sign{display:flex;gap:22px;align-items:flex-end;margin-top:30px;page-break-inside:avoid}.sign div{flex:1;border-top:1px solid #64748b;padding-top:4px;font-size:10px;color:#5a6a74}
+.sign .stamp{border:1px dashed #9aa8a2;border-radius:8px;height:62px;text-align:center;line-height:52px}`;
+
+/** The school's fee structure the way parents know it: fee items down the side, the three terms and the year's total across. */
 export function structureHtml(b: Brand, s: StructureView): string {
-  const total = s.items.reduce((n, i) => n + i.amountMinor, 0);
-  return page(b, `Fee structure ${s.classCode}`, `
-<div class="ttl"><h2>Fee structure</h2><div class="no">${esc(s.termLabel)}<br>${esc(s.classCode)}</div></div>
-<table><thead><tr><th>Item</th><th class="r">Amount</th></tr></thead><tbody>${s.items.map((i) => `<tr><td>${esc(i.name)}</td><td class="r">${kes(i.amountMinor)}</td></tr>`).join("")}<tr class="t"><td>Total per student</td><td class="r">${kes(total)}</td></tr></tbody></table>
-<div class="box" style="margin-top:12px"><span class="note">Due date</span><div class="big">${esc(date(s.dueAt))}</div></div>
-${s.payCode ? `<div class="box"><b>How to pay</b><p class="note" style="margin:4px 0 0">Pay on WhatsApp: message <b>${esc(s.whatsapp || WHATSAPP_NUMBER)}</b> (${esc(WHATSAPP_SHORT)}), choose <b>Shule Yangu</b> &rarr; <b>Pay fees</b>. School code: <b style="font-size:14px;letter-spacing:1px">SY-${esc(s.payCode)}</b>. You pay by M-PESA and get a receipt by SMS.</p></div>` : ""}
-<p class="note">Part-payments are welcome. Each payment is applied to the oldest fee first. Fees may be adjusted for individual students.</p>`);
+  const now = s.termNo ?? 1;
+  const terms: TermFees[] = [...(s.others ?? []).filter((t) => t.term !== now), { term: now, items: s.items, dueAt: s.dueAt }].sort((x, y) => x.term - y.term);
+  const total = sum(s.items);
+  const single = terms.length === 1;
+  const cols = single ? [now] : [1, 2, 3];
+  const at = (n: number): TermFees | undefined => terms.find((t) => t.term === n);
+  const cls = (n: number): string => (!single && n === now ? "r now" : "r");
+  const cell = (n: number, v: number | null | undefined): string => `<td class="${cls(n)}">${v == null ? "&ndash;" : num(v)}</td>`;
+  const yearTotal = terms.reduce((n, t) => n + sum(t.items), 0);
+  const rows = feeMatrix(terms).map((r) => `<tr><td>${esc(r.name)}</td>${cols.map((n) => cell(n, r.amounts[n - 1])).join("")}${single ? "" : `<td class="r"><b>${num(r.amounts.reduce<number>((n, v) => n + (v ?? 0), 0))}</b></td>`}</tr>`).join("");
+  const table = `<p class="cur">All amounts in Kenya Shillings (KES), per student</p>
+<div class="fs"><table><thead><tr><th>Fee item</th>${cols.map((n) => `<th class="${cls(n)}">Term ${n}</th>`).join("")}${single ? "" : `<th class="r">${terms.length === 3 ? "Full year" : "Total so far"}</th>`}</tr></thead>
+<tbody>${rows}<tr class="t"><td>Total</td>${cols.map((n) => cell(n, at(n) ? sum(at(n)!.items) : null)).join("")}${single ? "" : `<td class="r">${num(yearTotal)}</td>`}</tr>
+<tr class="due"><td>Due date</td>${cols.map((n) => `<td class="${cls(n)}">${at(n) ? esc(date(at(n)!.dueAt)) : "To be advised"}</td>`).join("")}${single ? "" : "<td></td>"}</tr></tbody></table></div>`;
+  const pay = s.payCode ? `<div class="pay"><div style="flex:1"><h3>How to pay: M-PESA through WhatsApp</h3><ol>
+<li>Message <b>${esc(s.whatsapp || WHATSAPP_NUMBER)}</b> on WhatsApp (${esc(WHATSAPP_SHORT)}).</li>
+<li>Choose <b>Shule Yangu</b>, then <b>Pay fees</b>.</li>
+<li>School code: <b class="code">SY-${esc(s.payCode)}</b></li>
+<li>Enter your M-PESA PIN on the prompt. Your receipt arrives by SMS.</li></ol></div>${s.qrSvg ? `<div class="qr">${s.qrSvg}<br>Scan to open WhatsApp</div>` : ""}</div>` : "";
+  return page(b, `Fee structure ${s.classCode}`, `<style>${FS_CSS(okColour(b.accent) ? b.accent : DEFAULT_ACCENT)}</style>
+<div class="fs-t"><h2>Fee structure${s.year ? ` ${esc(s.year)}` : ""}</h2><p><span>${esc(s.classCode)}</span></p></div>
+<div class="fs-hero"><div><small>${esc(s.termLabel)} fees</small><b>${kes(total)}</b></div><div><small>Due by</small><b>${esc(date(s.dueAt))}</b></div></div>
+${table}${pay}
+<ul class="notes"><li>Part-payments are welcome. Each payment clears the oldest fee first.</li><li>Individual charges or waivers may differ. Your child's balance on WhatsApp is the exact figure.</li>${s.payCode && s.parentPaysCost ? "<li>A transaction cost may be added to online payments.</li>" : ""}<li>Keep your receipt. Every receipt can be checked online with its QR code.</li></ul>
+<div class="sign"><div>Head Teacher / Principal</div><div>Bursar</div><div class="stamp">Official stamp</div></div>`);
 }
 
 export function verifyHtml(b: Brand | null, v: { valid: boolean; receiptNo?: string; studentMasked?: string; amountMinor?: number; paidAt?: number }): string {
