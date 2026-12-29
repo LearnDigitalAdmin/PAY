@@ -6,6 +6,8 @@
 //   jobLeaseReminders    daily 08:00 Nairobi: expire + SMS tenant and agent/landlord at 60 / 30 / 7 days
 // Collections (top level, admin-only; no client rules needed): pmsLeases, pmsLeaseRequests, leaseLinks.
 import { docFileName, dispositionName } from "./fileName";
+import { docId, orgKey, partyLink, registerSignDoc, setupLink } from "../signing/store";
+import { staffSigner } from "../signing/staff";
 import * as admin from "firebase-admin";
 import { randomInt } from "crypto";
 import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
@@ -161,11 +163,18 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
       if (l.renewsLeaseId) await db.doc(`${LEASES}/${l.renewsLeaseId}`).update({ status: "renewed", renewedBy: l.id, updatedAt: at }).catch(() => undefined);
       const au = audit(db, a, l.officeId, "lease.issue", l.id, `Lease ${l.id} issued`); await db.batch().set(au.ref, au.data).commit();
       const link = `${LINK_BASE}/${code}`;
+      // New copy = new signing round: forget the earlier signed file.
+      await db.doc(`${LINKS}/${code}`).set({ signedPath: null, signedState: null }, { merge: true });
+      await ref.update({ signing: {} });
+      await registerSignDoc({ id: docId("lease", l.id), kind: "lease", refId: l.id, rootId: a.rootId, officeId: l.officeId, title: `the tenancy agreement for ${l.unitNumber}`, linkCode: code, path,
+        parties: { tenant: { name: l.tenantName, phone: l.tenantPhone }, agency: { name: l.landlordName, phone: "" } } });
+      const signUrl = await partyLink(docId("lease", l.id), "tenant");
+      const both = signUrl ? `${link} . Sign it here: ${signUrl}` : link;
       const sms = first_
-        ? `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} is ready: ${link} . Pay rent, renew or request move-out: ${PAY_URL}`
-        : `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} was updated: ${link} . Manage it at ${PAY_URL}`;
+        ? `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} is ready. Download: ${both} . Pay rent, renew or request move-out: ${PAY_URL}`
+        : `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} was updated. Download: ${both} . Manage it at ${PAY_URL}`;
       const sent = await smsTenant(db, { ...l, id: l.id }, sms);
-      return { link, smsSent: sent, status };
+      return { link, signLink: signUrl, smsSent: sent, status };
     }
 
     if (op === "list") {
@@ -174,6 +183,17 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
       return { leases: rows.map(publicLease) };
     }
     if (op === "get") { const { l } = await loadLease(db, a, d.id); return { lease: publicLease(l) }; }
+
+    if (op === "signSetup") {   // own signature for any signing role; the stamp only for the account owner
+      const s = await staffSigner(db, a, req.auth!.token as Record<string, unknown>);
+      return { url: await setupLink(orgKey("pms", a.rootId), s, a.role === "owner") };
+    }
+    if (op === "signLink") {    // the landlord / agency side of one lease
+      const { l } = await loadLease(db, a, d.id);
+      const url = await partyLink(docId("lease", l.id), "agency", await staffSigner(db, a, req.auth!.token as Record<string, unknown>));
+      if (!url) throw new HttpsError("failed-precondition", "Issue the lease first, and make sure your profile has a Safaricom number.");
+      return { url };
+    }
 
     if (op === "extend") {
       const { ref, l } = await loadLease(db, a, d.id);
@@ -270,10 +290,13 @@ export const leaseLink = onRequest({ region: "us-central1", memory: "256MiB", ma
   const m = /^\/(?:l\/)?([a-z0-9]{5,12})\/?$/.exec(req.path || ""); if (!m) { res.status(404).send("Not found"); return; }
   const db = plotDb(); const ref = db.doc(`${LINKS}/${m[1]}`); const s = (await ref.get()).data();
   if (!s) { res.status(404).send("Link not found"); return; }
-  const file = admin.storage().bucket().file(String(s.path));
+  // Signed copy by default once anyone has signed; ?v=original is always the unsigned one.
+  const signed = typeof s.signedPath === "string" && req.query.v !== "original";
+  const file = admin.storage().bucket().file(String(signed ? s.signedPath : s.path));
   if (!(await file.exists())[0]) { res.status(404).send("Document not available"); return; }
   ref.update({ clicks: admin.firestore.FieldValue.increment(1) }).catch(() => undefined);
-  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "0" ? "inline" : "attachment"}; ${dispositionName(typeof s.filename === "string" && s.filename ? s.filename : s.kind === "landlordAgreement" ? `Landlord-Management-Agreement-${m[1]}.pdf` : `Tenancy-Agreement-${m[1]}.pdf`)}`, "Cache-Control": "private, no-store" });
+  const tag = (n: string) => n.replace(/\.pdf$/i, `-${signed ? s.signedState : "UNSIGNED"}.pdf`);
+  res.set({ "Content-Type": "application/pdf", "Content-Disposition": `${req.query.dl === "0" ? "inline" : "attachment"}; ${dispositionName(tag(typeof s.filename === "string" && s.filename ? s.filename : s.kind === "landlordAgreement" ? `Landlord-Management-Agreement-${m[1]}.pdf` : `Tenancy-Agreement-${m[1]}.pdf`))}`, "Cache-Control": "private, no-store" });
   file.createReadStream().on("error", () => { if (!res.headersSent) res.status(500).end(); }).pipe(res);
 });
 

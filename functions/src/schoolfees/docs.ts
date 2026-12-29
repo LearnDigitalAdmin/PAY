@@ -15,6 +15,7 @@ import { FEE_COL, feeDb } from "./db";
 import { ALPHABET } from "./payCode";
 import { Brand, WHATSAPP_NUMBER, makeBrand, okLogo, receiptHtml, structureHtml, verifyHtml } from "./render";
 import { verifyReceipt } from "./service";
+import { decorateSchoolDoc } from "../signing/school";
 import { StructureData, structuresForClass } from "./structures";
 
 export const LINKS_COL = "schoolDocLinks";
@@ -65,11 +66,11 @@ export async function renderLinkHtml(link: DocLink): Promise<string | null> {
     .filter((x) => x.termKey !== link.termKey && x.termKey.startsWith(`${year}_`))
     .map((x) => ({ term: Number(x.termKey.slice(-1)), items: x.items, dueAt: x.dueAt }));
   const digits = whatsapp.replace(/\D/g, "").replace(/^0/, "254");
-  return structureHtml(brand, {
+  return decorateSchoolDoc(structureHtml(brand, {
     termLabel: `${t.replace("T", "Term ")} ${year}`, termNo: Number(t.slice(1)), year, others, classCode: link.classCode, items: link.items, dueAt: link.dueAt,
     payCode: settings?.payCode, whatsapp, parentPaysCost: (settings?.parentSharePct ?? 0) > 0,
     qrSvg: settings?.payCode ? await qr(`https://wa.me/${digits}`) : undefined,
-  });
+  }), link.schoolId);
 }
 
 export async function getPdf(code: string): Promise<Buffer | null> {

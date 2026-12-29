@@ -58,6 +58,7 @@ import { gatePaystackRent } from "./pmsMultiUser/paystackRent";
 export * from "./pmsMultiUser";
 export { pmsLease, payLease, leaseLink, jobLeaseReminders } from "./lease";
 export { pmsLandlord, jobLandlordPayouts } from "./landlordMgmt";
+export { signApi } from "./signing";
 export { pmsTestEmail } from "./email/testEmail";
 export { lmm_getPlan, lmm_start, lmm_pay, lmm_setupRecipient, lmm_recipientStatus, jobLmmDailySweep } from "./lmm";
 export * from "./lmmx";

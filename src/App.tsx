@@ -1,3 +1,4 @@
+import SignPage from './SignPage';
 // App.tsx - Main Application Component with Routing
 import React, { useEffect, useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
@@ -86,6 +87,7 @@ const App: React.FC = () => {
         <Route path="/faq" element={<FAQPage />} />
           <Route path="/fees" element={<FeesPortal />} />
         <Route path="/contact" element={<Contact />} />
+        <Route path="/sign/:token" element={<SignPage />} />
 
         {/* Protected Routes */}
         <Route

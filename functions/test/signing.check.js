@@ -1,0 +1,36 @@
+/* Signing flow against in-memory Firestore/Storage. Run: npm run build && node test/signing.check.js */
+process.env.MYCHAMA_ID_PEPPER = "pepper"; process.env.MYCHAMA_HP_SMS_USERID = process.env.HP_SMS_USERID = "u";
+const assert = require("assert"), path = require("path"), axios = require("axios"), admin = require("firebase-admin");
+const { FakeDb, install } = require("./lmm-fake-firestore");
+const db = new FakeDb(); install(db);
+const L = (...p) => require(path.join(__dirname, "..", "lib", ...p));
+const sms = []; const sm = L("mychama", "sms"); sm.sendHpSmsChecked = async (p, m) => { sms.push(m); return true; };
+const files = new Map(); const bucket = { file: (n) => ({ save: async (b) => files.set(n, Buffer.from(b)), download: async () => [files.get(n)] }) };
+Object.defineProperty(admin, "storage", { value: () => ({ bucket: () => bucket }), configurable: true });
+const S = L("signing", "store"), R = L("signing", "render"), { signApi } = L("signing", "index");
+const { PDFDocument } = require("pdf-lib");
+const call = (data) => signApi.run({ data, rawRequest: { headers: {} } });
+const PNG = require("zlib"); const png = () => { const { crc32 } = PNG; const chunk = (t, d) => { const b = Buffer.concat([Buffer.from(t), d]); const o = Buffer.alloc(8 + b.length); o.writeUInt32BE(d.length); b.copy(o, 4); o.writeUInt32BE(crc32(b) >>> 0, 4 + b.length); return o; };
+  const h = Buffer.alloc(13); h.writeUInt32BE(100); h.writeUInt32BE(50, 4); h[8] = 8; h[9] = 6; const raw = require("crypto").randomBytes(401 * 50); for (let i = 0; i < 50; i++) raw[i * 401] = 0;
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", h), chunk("IDAT", PNG.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]).toString("base64"); };
+(async () => {
+  const pdf = await PDFDocument.create(); pdf.addPage(); pdf.setKeywords(["sign:" + Buffer.from(JSON.stringify([{ p: "tenant", page: 0, x: 50, y: 300, w: 230 }])).toString("base64")]);
+  files.set("leases/r/1.pdf", Buffer.from(await pdf.save()));
+  await db.doc("pmsLeases/1").set({ status: "active" });
+  await S.registerSignDoc({ id: "lease_1", kind: "lease", refId: "1", rootId: "r", officeId: "HO", title: "the lease", linkCode: "abc", path: "leases/r/1.pdf", parties: { tenant: { name: "Jane Doe", phone: "+254712345678" } } });
+  const token = (await S.partyLink("lease_1", "tenant")).split("/").pop();
+  await assert.rejects(call({ op: "sign", token, confirm: true }), /session/i);
+  await call({ op: "otp", token }); await assert.rejects(call({ op: "otp", token }), /minute/);
+  await assert.rejects(call({ op: "verify", token, code: "x" }), /Wrong/);
+  const { session } = await call({ op: "verify", token, code: sms[0].slice(0, 6) });
+  await assert.rejects(call({ op: "saveStamp", token, session, confirm: true }), /cannot change/);
+  const args = { op: "sign", token, session, confirm: true, name: "Jane Doe", idNo: "12345678", png: png() };
+  await assert.rejects(call({ ...args, stamp: true }), /may not apply/);
+  await assert.rejects(call({ ...args, confirm: false }), /Confirm/);
+  await call(args);
+  const link = (await db.doc("leaseLinks/abc").get()).data(); assert.strictEqual(link.signedState, "SIGNED"); assert(files.has(link.signedPath)); assert(files.has("leases/r/1.pdf"));
+  await assert.rejects(call(args), /session/i);
+  await S.registerSignDoc({ id: "lease_1", kind: "lease", refId: "1", rootId: "r", officeId: "HO", title: "t", linkCode: "abc", path: "leases/r/1.pdf", parties: { tenant: { name: "Jane", phone: "+254712345678" } } });
+  await assert.rejects(call({ op: "open", token }), /changed/);
+  console.log("signing: all checks passed");
+})().catch((e) => { console.error("FAIL", e.message); process.exit(1); });

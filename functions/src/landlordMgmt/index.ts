@@ -8,6 +8,8 @@ import * as admin from "firebase-admin";
 import axios from "axios";
 import { randomInt, randomUUID } from "crypto";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
+import { docId, partyLink, registerSignDoc, saveHtml } from "../signing/store";
+import { staffSigner } from "../signing/staff";
 import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
 import { JOB_QUEUE } from "../scheduler/jobOptions";
@@ -111,10 +113,11 @@ async function notifyAll(db: admin.firestore.Firestore, rec: Rec, landlordText: 
 }
 /** Agreement goes both ways: SMS with link (Kenyan numbers) + email with the PDF attached, to the landlord and to the agency. */
 async function sendAgreement(db: admin.firestore.Firestore, rec: Rec, link: string, bytes: Buffer, agency: string): Promise<void> {
+  const signUrl = rec.signing?.landlord ? null : await partyLink(docId("landlord", rec.key), "landlord");
   const fname = `Landlord-Management-Agreement-${String(rec.propertyName).replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}-${rec.agreementRef}.pdf`;
   const att = [{ name: fname, content: bytes }];
-  await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1). Rent and deduction alerts will come to this number and your email.`);
-  if (rec.landlord.email) await mail(db, rec.landlord.email, `Your management agreement - ${rec.propertyName}`, `Hi ${first(rec.landlord.name)},\n${agency} has prepared the management agreement for ${rec.propertyName}. It is attached, and you can also open it here:\n${link}\nYou will receive rent, deduction and payout alerts by email${rec.landlord.phone && rec.landlord.phone.startsWith("+254") ? " and SMS" : ""}.`, att);
+  await sms(db, rec, rec.landlord.phone, `Hi ${first(rec.landlord.name)}, your management agreement with ${agency} for ${rec.propertyName} is ready: ${link} (download: ${link}?dl=1).${signUrl ? ` Sign here: ${signUrl} .` : ""} Rent and deduction alerts will come to this number and your email.`);
+  if (rec.landlord.email) await mail(db, rec.landlord.email, `Your management agreement - ${rec.propertyName}`, (signUrl ? `To sign online: ${signUrl}\n\n` : "") + `Hi ${first(rec.landlord.name)},\n${agency} has prepared the management agreement for ${rec.propertyName}. It is attached, and you can also open it here:\n${link}\nYou will receive rent, deduction and payout alerts by email${rec.landlord.phone && rec.landlord.phone.startsWith("+254") ? " and SMS" : ""}.`, att);
   for (const p of rec.notifyPhones || []) await sms(db, rec, p, `Landlord agreement for ${rec.propertyName} (${rec.landlord.name}) generated: ${link}`);
   for (const e of rec.notifyEmails || []) await mail(db, e, `Landlord agreement - ${rec.propertyName}`, `Agreement for ${rec.propertyName} (${rec.landlord.name}) v${rec.version}:\n${link}`, att);
 }
@@ -143,7 +146,11 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
   if (!code) throw new HttpsError("internal", "Could not allocate a link.");
   // Download name: agency + landlord agreement + property + ref (never "lease-xxxx").
   const filename = docFileName(internal ? "Samuhia" : agencyName, "Landlord-Management-Agreement", rec.propertyName, rec.agreementRef);
-  await db.doc(`${LINKS}/${code}`).update({ filename, kind: "landlordAgreement" }).catch(() => undefined);
+  await db.doc(`${LINKS}/${code}`).update({ filename, kind: "landlordAgreement", signedPath: null, signedState: null }).catch(() => undefined);
+  const htmlPath = path.replace(/\.pdf$/, ".html");
+  await saveHtml(htmlPath, html);   // frozen text: signatures are later filled into its markers
+  await registerSignDoc({ id: docId("landlord", rec.key), kind: "landlord", refId: rec.key, rootId: rec.rootId, officeId: rec.officeId, title: `the management agreement for ${rec.propertyName}`, linkCode: code, path, htmlPath,
+    parties: { landlord: { name: rec.landlord.name, phone: rec.landlord.phone || "" }, agency: { name: agencyName, phone: "" } } });
   return { link: `${LINK_BASE}/${code}`, code, bytes };
 }
 const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };
@@ -338,6 +345,7 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
         version: (old?.version ?? 0) + 1, agreementRef: old?.agreementRef ?? `LMA-${propertyId}-${at.slice(2, 10).replace(/-/g, "")}`, shortCode: old?.shortCode ?? null, createdBy: old?.createdBy ?? actorRef(a), createdAt: old?.createdAt ?? at, updatedAt: at,
       };
       const { link, code, bytes } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
+      rec.signing = {};
       await ref.set(rec);
       const au = auditEntry(db, a.rootId, { actor: actorRef(a), officeId, action: "landlord.save", entity: { kind: "landlord", id: key } as any, summary: `Landlord agreement v${rec.version} for ${rec.propertyName}` } as any); await db.batch().set(au.ref, au.data).commit();
       const agency = String(root.businessName || root.name || "Your agent");
@@ -346,9 +354,16 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
       await db.doc(`users/${a.rootId}/properties/${propertyId}`).update({ landlordName: rec.landlord.name, landlordEmail: rec.landlord.email, landlordPhone: rec.landlord.phone, landlordIdNo: rec.landlord.idNo, landlordKraPin: rec.landlord.kraPin, landlordAddress: rec.landlord.address }).catch(() => undefined);
       return { landlord: view(rec), link, smsSent: true, emailSent: true };
     }
+    if (op === "signLink") {
+      const { r } = await load(d.propertyId);
+      const url = await partyLink(docId("landlord", r.key), "agency", await staffSigner(db, a, req.auth!.token as Record<string, unknown>));
+      if (!url) throw new HttpsError("failed-precondition", "Regenerate the agreement first to enable signing.");
+      return { url };
+    }
     if (op === "resend") {
       const { r } = await load(d.propertyId); const root = (await db.doc(`users/${a.rootId}`).get()).data() ?? {};
-      const [bytes] = await admin.storage().bucket().file(`landlordAgreements/${r.rootId}/${r.propertyId}.pdf`).download();
+      const signed = (await db.doc(`signDocs/${docId("landlord", r.key)}`).get()).data()?.signedPath;
+      const [bytes] = await admin.storage().bucket().file(String(signed || `landlordAgreements/${r.rootId}/${r.propertyId}.pdf`)).download();
       await sendAgreement(db, r, `${LINK_BASE}/${r.shortCode}`, bytes, root.internal === true ? "Samuhia" : String(root.businessName || root.name || "Your agent")); return { ok: true };
     }
     if (op === "addDeduction" || op === "cancelDeduction") {
