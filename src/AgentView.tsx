@@ -434,7 +434,7 @@ const AgentView: React.FC = () => {
               { id: 'payments', label: 'Payments', icon: History, run: () => jumpTo('nav-payments') },
               { id: 'payouts', label: 'Payouts', icon: Landmark, run: payouts },
               { id: 'chama', label: 'MyChama', icon: Users, anchor: 'nav-chama', run: () => jumpTo('nav-chama') },
-              { id: 'fees', label: 'School fees', icon: GraduationCap, anchor: 'nav-fees', run: () => jumpTo('nav-fees') },
+              { id: 'fees', label: 'School fees', icon: GraduationCap, anchor: 'nav-fees', run: () => navigate('/fees') },
               { id: 'help', label: 'Help', icon: CircleHelp, run: handleHelp },
             ]}
             actions={[{ label: 'Collect a payment', icon: Banknote, run: collect, needsNet: true }]}

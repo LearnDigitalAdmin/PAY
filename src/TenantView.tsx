@@ -188,7 +188,7 @@ const TenantView: React.FC = () => {
               { id: 'lease', label: 'Lease', icon: ScrollText, anchor: 'nav-lease', run: () => jumpTo('nav-lease') },
               { id: 'credit', label: 'Credit report', icon: Gauge, anchor: 'nav-credit', run: () => jumpTo('nav-credit') },
               { id: 'chama', label: 'MyChama', icon: Users, anchor: 'nav-chama', run: () => jumpTo('nav-chama') },
-              { id: 'fees', label: 'School fees', icon: GraduationCap, anchor: 'nav-fees', run: () => jumpTo('nav-fees') },
+              { id: 'fees', label: 'School fees', icon: GraduationCap, anchor: 'nav-fees', run: () => navigate('/fees') },
             ]}
             actions={pay} alerts={[]}
             records={invoices.map((i) => ({ id: i.id, title: i.billingMonth, sub: i.isPaid ? 'Paid' : 'Unpaid', right: i.isPaid ? '' : `KES ${due(i).toLocaleString()}`, run: () => (i.isPaid ? show('invoices') : handlePayNow(i)) }))} />

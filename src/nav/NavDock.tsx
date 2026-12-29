@@ -18,9 +18,9 @@ const write = (k: string, v: string[]) => { try { localStorage.setItem(k, JSON.s
 const ROW = 'flex w-full items-center gap-3 border-b border-gray-100 px-1 py-3 text-left text-sm text-gray-900 disabled:opacity-50';
 const HEAD = 'mb-1 mt-4 text-xs font-semibold text-gray-500';
 
-interface Props { userKey: string; active: string; entries: NavEntry[]; actions: NavAction[]; alerts: NavAction[]; records: NavRecord[]; onSignOut: () => void }
+interface Props { userKey: string; active: string; entries: NavEntry[]; actions: NavAction[]; alerts: NavAction[]; records: NavRecord[]; onSignOut: () => void; recordsLabel?: string; placeholder?: string }
 
-export default function NavDock({ userKey, active, entries, actions, alerts, records, onSignOut }: Props) {
+export default function NavDock({ userKey, active, entries, actions, alerts, records, onSignOut, recordsLabel = 'Invoices', placeholder = 'Invoice, tenant ID or section' }: Props) {
   const online = useSyncExternalStore(subscribe, () => navigator.onLine);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -94,7 +94,7 @@ export default function NavDock({ userKey, active, entries, actions, alerts, rec
                 </>
               ) : (
                 <>
-                  {found.length > 0 && <><p className={HEAD}>Invoices</p>{found.map(record)}</>}
+                  {found.length > 0 && <><p className={HEAD}>{recordsLabel}</p>{found.map(record)}</>}
                   {!needle && alerts.length > 0 && <><p className={HEAD}>Needs attention</p>{alerts.map(action)}</>}
                   {tasks.length > 0 && <><p className={HEAD}>Do</p>{tasks.map(action)}</>}
                   {!needle && recent.length > 0 && <><p className={HEAD}>Recent</p>{recent.map(record)}</>}
@@ -117,7 +117,7 @@ export default function NavDock({ userKey, active, entries, actions, alerts, rec
             <div className="flex gap-2 border-t border-gray-200 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]">
               <label className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-gray-100 px-3">
                 <Search className="h-4 w-4 text-gray-400" aria-hidden="true" />
-                <input value={q} onChange={(ev) => { setQ(ev.target.value); setEditing(false); }} placeholder="Invoice, tenant ID or section" aria-label="Search" className="min-w-0 flex-1 bg-transparent py-3 text-base text-gray-900 outline-none" />
+                <input value={q} onChange={(ev) => { setQ(ev.target.value); setEditing(false); }} placeholder={placeholder} aria-label="Search" className="min-w-0 flex-1 bg-transparent py-3 text-base text-gray-900 outline-none" />
               </label>
               <button type="button" onClick={close} className="px-2 text-sm text-gray-600">Close</button>
             </div>

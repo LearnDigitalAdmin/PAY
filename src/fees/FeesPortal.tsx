@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
+import NavDock from '../nav/NavDock';
+import BrandLogo from '../theme/BrandLogo';
+import { useSession } from '../session/session';
 import { signOut, type User as FirebaseUser } from 'firebase/auth';
-import { GraduationCap, Plus, Download, LogOut, Receipt as ReceiptIcon } from 'lucide-react';
+import { Plus, Download, LogOut, Receipt as ReceiptIcon, ArrowLeft, House, LayoutDashboard, Users, School, Banknote } from 'lucide-react';
 import { auth, AuthService } from '../Firebase';
 import { type Child, type FeeMe, e164, errText, feeMe, feeUnlinkChild, kes } from './api';
 import PayFees from './PayFees';
@@ -14,16 +17,25 @@ type Tab = 'overview' | 'children' | 'school';
 export default function FeesPortal() {
   const [user, setUser] = useState<FirebaseUser | null | undefined>(undefined);
   useEffect(() => AuthService.onAuthChange(setUser), []);
+  // Same frame as the rent dashboards, so school fees reads as one section of the app.
+  const { role } = useSession();
+  const home = role === 'agent' ? '/agent' : role === 'tenant' ? '/tenant' : '/';
   return (
-    <div className="min-h-screen bg-gray-50">
-      <header className="bg-white border-b sticky top-0 z-30">
-        <div className="max-w-4xl mx-auto px-4 py-3 flex items-center gap-2">
-          <GraduationCap className="w-6 h-6 text-green-600" /><Link to="/" className="font-bold text-gray-900">Samuhia Pay</Link><span className="text-gray-400">/</span><span className="font-semibold text-gray-700">School fees</span>
-          {user && <button onClick={() => signOut(auth)} className="ml-auto text-sm text-gray-600 inline-flex items-center gap-1"><LogOut className="w-4 h-4" />Sign out</button>}
+    <div className="min-h-screen bg-gradient-to-br from-indigo-50 to-purple-100 pb-24 md:pb-8">
+      <header className="bg-white shadow-sm sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex items-center justify-between gap-3">
+          <div>
+            <BrandLogo variant="lockup" className="h-8 w-auto mb-2" />
+            <h1 className="text-xl sm:text-2xl font-bold text-gray-900">School Fees</h1>
+          </div>
+          <div className="flex items-center gap-2 text-sm">
+            <Link to={home} className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-gray-700 hover:bg-gray-100"><ArrowLeft className="w-4 h-4" />{role ? 'Dashboard' : 'Home'}</Link>
+            {user && <button onClick={() => signOut(auth)} className="hidden md:inline-flex items-center gap-1 px-3 py-2 rounded-lg text-gray-700 hover:bg-gray-100"><LogOut className="w-4 h-4" />Sign out</button>}
+          </div>
         </div>
       </header>
-      <main className="max-w-4xl mx-auto px-4 py-5">
-        {user === undefined ? <p className="text-gray-500">Loading…</p> : user ? <Portal /> : <SignIn />}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5">
+        {user === undefined ? <p className="text-gray-500">Loading…</p> : user ? <Portal uid={user.uid} home={home} /> : <SignIn />}
       </main>
     </div>
   );
@@ -52,14 +64,20 @@ function SignIn() {
   );
 }
 
-function Portal() {
-  const [me, setMe] = useState<FeeMe | null>(null); const [err, setErr] = useState(''); const [tab, setTab] = useState<Tab>('overview');
+function Portal({ uid, home }: { uid: string; home: string }) {
+  const navigate = useNavigate();
+  const [me, setMe] = useState<FeeMe | null>(null); const [err, setErr] = useState(''); const [chosen, setTab] = useState<Tab | null>(null);
   const [pay, setPay] = useState<Child | null>(null); const [adding, setAdding] = useState(false);
   const load = useCallback(() => feeMe().then(setMe).catch((e) => setErr(errText(e))), []);
   useEffect(() => { void load(); }, [load]);
   if (err) return <p className="text-red-600">{err}</p>;
   if (!me) return <p className="text-gray-500">Loading…</p>;
   const hasSchool = me.schools.length > 0;
+  // School staff with no children of their own land straight on their school.
+  const tab: Tab = chosen ?? (hasSchool && me.children.length === 0 ? 'school' : 'overview');
+  const show = (t: Tab) => { setTab(t); window.scrollTo({ top: 0, behavior: 'smooth' }); };
+  const owing = me.children.filter((c) => c.owedMinor > 0);
+  const payActions = owing.map((c) => ({ label: `Pay fees for ${c.name}: ${kes(c.owedMinor)}`, icon: Banknote, needsNet: true, run: () => setPay(c) }));
   const tabs: [Tab, string][] = [['overview', 'Overview'], ['children', 'My children'], ...(hasSchool ? [['school', 'My school'] as [Tab, string]] : [])];
   const stat = (label: string, v: string, tone = 'text-gray-900') => <div className="bg-white rounded-xl shadow p-4"><p className="text-xs text-gray-500">{label}</p><p className={`text-xl font-bold ${tone}`}>{v}</p></div>;
 
@@ -82,7 +100,7 @@ function Portal() {
 
   return (
     <>
-      <div className="flex gap-2 mb-4 overflow-x-auto">{tabs.map(([k, l]) => <button key={k} onClick={() => setTab(k)} className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap ${tab === k ? 'bg-gray-900 text-white' : 'bg-white text-gray-700 shadow'}`}>{l}</button>)}</div>
+      <div className="hidden md:flex gap-2 mb-4">{tabs.map(([k, l]) => <button key={k} onClick={() => setTab(k)} className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap ${tab === k ? 'bg-indigo-600 text-white' : 'bg-white text-gray-700 shadow'}`}>{l}</button>)}</div>
 
       {tab === 'overview' && (<div className="space-y-4">
         {me.children.length > 0 && <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">{stat('Owed now', kes(me.totals.owedMinor), me.totals.owedMinor > 0 ? 'text-red-600' : 'text-green-700')}{stat('Due by month end', kes(me.totals.dueByMonthEndMinor))}{stat('Paid this month', kes(me.totals.paidMonthMinor), 'text-green-700')}{stat('Paid in total', kes(me.totals.paidTotalMinor))}</div>}
@@ -92,13 +110,24 @@ function Portal() {
             <p className="text-sm text-gray-600 mb-4">{hasSchool ? 'You are connected to a school. See the My school tab.' : 'We did not find this phone number on any school record. Connect a child with their school details.'}</p>
             <button onClick={() => setAdding(true)} className="bg-green-600 text-white px-5 py-2 rounded-lg font-semibold inline-flex items-center gap-2"><Plus className="w-4 h-4" />Add a child</button></div>
         )}
-        <div className="bg-white rounded-xl shadow p-4 text-sm text-gray-700">Rent and chama payments are on your <Link className="text-green-700 underline" to="/">tenant dashboard</Link>. You can also pay fees on WhatsApp: <a className="text-green-700 underline" href="https://wa.me/254101716473">wa.me/254101716473</a>.</div>
+        <div className="bg-white rounded-xl shadow p-4 text-sm text-gray-700">Rent and chama payments are on your <Link className="text-green-700 underline" to={home}>dashboard</Link>. You can also pay fees on WhatsApp: <a className="text-green-700 underline" href="https://wa.me/254101716473">wa.me/254101716473</a>.</div>
       </div>)}
 
       {tab === 'children' && (<div className="space-y-4">{me.children.map((c) => childCard(c, true))}
         <button onClick={() => setAdding(true)} className="w-full border-2 border-dashed border-gray-300 rounded-xl py-4 text-gray-700 font-medium inline-flex items-center justify-center gap-2"><Plus className="w-4 h-4" />Add a child</button></div>)}
 
       {tab === 'school' && (<div className="space-y-8">{me.schools.map((s) => <SchoolFees key={s.schoolId} schoolId={s.schoolId} />)}</div>)}
+
+      <NavDock userKey={`fees:${uid}`} active={tab} onSignOut={() => void signOut(auth)} recordsLabel="Children" placeholder="Child, class or section"
+        entries={[
+          { id: 'home', label: 'Home', icon: House, run: () => navigate(home) },
+          { id: 'overview', label: 'Overview', icon: LayoutDashboard, run: () => show('overview') },
+          { id: 'children', label: 'Children', icon: Users, run: () => show('children') },
+          ...(hasSchool ? [{ id: 'school', label: 'My school', icon: School, run: () => show('school') }] : []),
+          { id: 'add', label: 'Add child', icon: Plus, run: () => setAdding(true) },
+        ]}
+        actions={payActions} alerts={[]}
+        records={me.children.map((c) => ({ id: c.studentId, title: c.name, sub: `${c.classCode} · ${c.schoolName}`, right: c.owedMinor > 0 ? kes(c.owedMinor) : 'Paid up', run: () => (c.owedMinor > 0 ? setPay(c) : show('children')) }))} />
 
       {pay && <PayFees child={pay} phone={me.phone} onClose={() => setPay(null)} onPaid={() => void load()} />}
       {adding && <LinkChild onClose={() => setAdding(false)} onLinked={() => void load()} />}
