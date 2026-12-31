@@ -3,7 +3,7 @@ import { DESK, deskDb } from "./db";
 import type { Product } from "./config";
 import type { DeskAuditEntry, DeskCommission, DeskEventDoc, DeskEventType } from "./types";
 
-const TYPES: DeskEventType[] = ["sms_purchase", "subscription_payment", "report_purchase", "rent_payment", "refund"];
+const TYPES: DeskEventType[] = ["sms_purchase", "subscription_payment", "report_purchase", "rent_payment", "school_fee", "refund"];
 const PRODUCTS: Product[] = ["chama", "school", "pms"];
 const isMinor = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 const isPeriod = (s: unknown): boolean => typeof s === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(s);

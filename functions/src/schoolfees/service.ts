@@ -20,12 +20,16 @@ import { DEFAULT_RATES, FeeMathError, FeeRates, quote, validateRates } from "./f
 import { allocatePayment, OwedItem, totalOwedMinor } from "./ledger";
 import { raiseFeeFlag } from "./flags";
 import { makeChallenge, readChallenge, SCHOOLFEE_API_KEY } from "./auth";
+import { planDeskShare, ServingDesk } from "./deskShare";
+import { writeDeskEventResilient } from "../desk/events";
 
 export const PAY_REF_PREFIX = "SFP_";
 const CHALLENGE_TTL_MS = 10 * 60_000;
 const MAX_NAME_ATTEMPTS = 2;
 const PHONE_PAYMENTS_PER_DAY = 10;
 const PENDING_WINDOW_MS = 3 * 60_000;
+/** Desk counter only: how far above the balance a parent may knowingly pay. The excess is held as credit for later fees. */
+export const MAX_OVERPAY_MINOR = 20_000_000;
 
 export type Fail = { ok: false; code: string; message: string };
 const fail = (code: string, message: string): Fail => ({ ok: false, code, message });
@@ -34,7 +38,7 @@ const rand = (len: number): string => Array.from({ length: len }, () => ALPHABET
 const isExists = (e: unknown): boolean => (e as { code?: unknown })?.code === 6 || /ALREADY_EXISTS/.test(String((e as Error)?.message));
 
 export const normaliseAdmissionNo = (raw: string): string => raw.trim().toUpperCase().replace(/\s+/g, "");
-const firstNameKey = (s: string): string => (s.trim().split(/\s+/)[0] ?? "").toLowerCase().replace(/[^a-z\u00c0-\u024f]/g, "");
+export const firstNameKey = (s: string): string => (s.trim().split(/\s+/)[0] ?? "").toLowerCase().replace(/[^a-z\u00c0-\u024f]/g, "");
 export const maskName = (s: string): string => s.trim().split(/\s+/).map((w) => (w ? `${w[0]}***` : "")).join(" ");
 
 export interface SchoolDoc { name?: string; supportAgents?: Record<string, unknown> | null }
@@ -160,7 +164,7 @@ export type StartOk = { ok: true; reference: string; displayText: string; feeMin
  * the payer typed the child's name (WhatsApp, payer), a signed-in parent whose number is on the student's record (bot, parent),
  * or a school admin (Register screen or bot, admin). Amounts, split and subaccount are loaded and computed here, always.
  */
-export async function startForStudent(i: { schoolId: string; studentId: string; phone: string; amountMinor?: unknown; by: "payer" | "parent" | "admin" }, now = Date.now()): Promise<Fail | StartOk> {
+export async function startForStudent(i: { schoolId: string; studentId: string; phone: string; amountMinor?: unknown; by: "payer" | "parent" | "admin" | "desk"; allowOver?: boolean; desk?: ServingDesk & { noSplit?: boolean } }, now = Date.now()): Promise<Fail | StartOk> {
   const db = feeDb();
   const { schoolId, studentId, phone: payerPhone } = i;
   const stSnap = await db.doc(`${FEE_COL.students}/${studentId}`).get();
@@ -174,10 +178,11 @@ export async function startForStudent(i: { schoolId: string; studentId: string; 
   const account = (await db.doc(`${FEE_COL.accounts}/${schoolId}_${studentId}`).get()).data() as AccountDoc | undefined;
   const items = chargesToItems(account?.charges);
   const owed = totalOwedMinor(items);
-  if (owed <= 0) return fail("NOTHING_DUE", "There is no fee balance due for this student. Thank you!");
+  const over = i.by === "desk" && i.allowOver === true;
+  if (owed <= 0 && !over) return fail("NOTHING_DUE", "There is no fee balance due for this student. Thank you!");
   const amount = i.amountMinor === undefined || i.amountMinor === null ? owed : i.amountMinor;
   if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 100) return fail("BAD_AMOUNT", "Please enter an amount of at least KES 1.");
-  if (amount > owed) return fail("BAD_AMOUNT", "That is more than the balance due. Please enter the balance or less.");
+  if (amount > (over ? owed + MAX_OVERPAY_MINOR : owed)) return fail("BAD_AMOUNT", "That is more than the balance due. Please enter the balance or less.");
 
   if (!(await rateOk(`pay|${payerPhone}`, PHONE_PAYMENTS_PER_DAY, 86_400_000))) return fail("RATE", "Too many payment attempts today. Please try again tomorrow.");
   const recent = (await db.collection(FEE_COL.payments).where("studentId", "==", studentId).where("status", "==", "pending").limit(5).get())
@@ -196,7 +201,9 @@ export async function startForStudent(i: { schoolId: string; studentId: string; 
   // At least 1 cent: a zero transaction_charge could fall back to the subaccount's own percentage.
   const transactionCharge = Math.max(1, q.serviceFeeMinor);
   const reference = `${PAY_REF_PREFIX}${schoolId}_${now.toString(36)}${crypto.randomBytes(3).toString("hex")}`.slice(0, 60);
+  const share = i.desk && !i.desk.noSplit ? await planDeskShare(i.desk, { schoolSubaccount: state.subaccount, chargeMinor: q.chargeMinor, serviceFeeMinor: q.serviceFeeMinor }) : null;
   await db.doc(`${FEE_COL.payments}/${reference}`).create({
+    ...(i.desk ? { deskAgentId: i.desk.agentId, deskAgentCode: i.desk.agentCode, deskShareMinor: share?.shareMinor ?? 0, deskSharePct: share?.pct ?? 0 } : {}),
     reference, schoolId, studentId, payerPhone, status: "initiating", createdAt: now, initiatedBy: i.by,
     feeMinor: q.feeMinor, parentSharePct: q.parentSharePct, rates, subaccount: state.subaccount, transactionChargeMinor: transactionCharge,
     serviceFeeMinor: q.serviceFeeMinor, parentExtraMinor: q.parentExtraMinor, chargeMinor: q.chargeMinor, schoolNetMinor: q.schoolNetMinor, platformNetMinor: q.platformNetMinor,
@@ -204,22 +211,25 @@ export async function startForStudent(i: { schoolId: string; studentId: string; 
   try {
     const res = await axios.post(`${PAYSTACK_API_BASE}/charge`, {
       email: `schoolfee.${schoolId}@samuhia.co.ke`, amount: q.chargeMinor, currency: "KES", reference,
-      subaccount: state.subaccount, transaction_charge: transactionCharge, bearer: "subaccount",
+      ...(share ? { split_code: share.splitCode } : { subaccount: state.subaccount, transaction_charge: transactionCharge, bearer: "subaccount" }),
       mobile_money: { phone: payerPhone, provider: "mpesa" },
       metadata: { chargeType: "school_fee", schoolId, studentId, feeMinor: q.feeMinor },
     }, { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, "Content-Type": "application/json" }, timeout: 30_000 });
     if (!res.data?.status) throw new Error(res.data?.message || "Paystack refused the charge");
     await db.doc(`${FEE_COL.payments}/${reference}`).update({ status: "pending" });
-    return { ok: true, reference, displayText: String(res.data.data?.display_text || "Check your phone for the M-PESA prompt"), feeMinor: q.feeMinor, parentExtraMinor: q.parentExtraMinor, chargeMinor: q.chargeMinor, balanceMinor: owed - q.feeMinor };
+    return { ok: true, reference, displayText: String(res.data.data?.display_text || "Check your phone for the M-PESA prompt"), feeMinor: q.feeMinor, parentExtraMinor: q.parentExtraMinor, chargeMinor: q.chargeMinor, balanceMinor: Math.max(0, owed - q.feeMinor) };
   } catch (err) {
     await db.doc(`${FEE_COL.payments}/${reference}`).update({ status: "failed", error: "start_failed" });
+    // Paystack refused the split outright (4xx, so no prompt was sent): the parent's payment matters more than the desk share.
+    const http = (err as { response?: { status?: number } })?.response?.status ?? 0;
+    if (share && i.desk && http >= 400 && http < 500) return startForStudent({ ...i, desk: { ...i.desk, noSplit: true } }, now);
     const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message || (err as Error)?.message || "";
     return fail("START_FAILED", `The payment could not be started${msg ? `: ${String(msg).slice(0, 80)}` : "."}`);
   }
 }
 
 /** What a payment WOULD cost, with nothing started: lets the bot show the exact amount before the M-PESA prompt is sent. */
-export async function previewForStudent(i: { schoolId: string; studentId: string; amountMinor?: unknown }, now = Date.now()):
+export async function previewForStudent(i: { schoolId: string; studentId: string; amountMinor?: unknown; allowOver?: boolean }, now = Date.now()):
   Promise<Fail | { ok: true; owedMinor: number; feeMinor: number; parentExtraMinor: number; chargeMinor: number }> {
   const db = feeDb();
   const st = (await db.doc(`${FEE_COL.students}/${i.studentId}`).get()).data() as StudentDoc | undefined;
@@ -228,10 +238,10 @@ export async function previewForStudent(i: { schoolId: string; studentId: string
   const state = collectionState(settings, settlement, now);
   if (!state.active) return fail("NOT_ACCEPTING", "This school is not yet set up to receive fee payments here. Please ask the school.");
   const owed = totalOwedMinor(chargesToItems(((await db.doc(`${FEE_COL.accounts}/${i.schoolId}_${i.studentId}`).get()).data() as AccountDoc | undefined)?.charges));
-  if (owed <= 0) return fail("NOTHING_DUE", "There is no fee balance due for this student. Thank you!");
+  if (owed <= 0 && !i.allowOver) return fail("NOTHING_DUE", "There is no fee balance due for this student. Thank you!");
   const amount = i.amountMinor === undefined || i.amountMinor === null ? owed : i.amountMinor;
   if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 100) return fail("BAD_AMOUNT", "Please enter an amount of at least KES 1.");
-  if (amount > owed) return fail("BAD_AMOUNT", "That is more than the balance due. Please enter the balance or less.");
+  if (amount > (i.allowOver ? owed + MAX_OVERPAY_MINOR : owed)) return fail("BAD_AMOUNT", "That is more than the balance due. Please enter the balance or less.");
   try {
     const q = quote(amount, state.sharePct, await loadRates());
     return { ok: true, owedMinor: owed, feeMinor: q.feeMinor, parentExtraMinor: q.parentExtraMinor, chargeMinor: q.chargeMinor };
@@ -259,6 +269,7 @@ async function verifyCharge(reference: string): Promise<{ ok: boolean; amount: n
 }
 
 interface PaymentDoc {
+  deskAgentId?: string; deskShareMinor?: number; deskSharePct?: number; paidAt?: number;
   reference: string; schoolId: string; studentId: string; payerPhone: string; status: string; feeMinor: number; parentSharePct: number;
   rates: FeeRates; chargeMinor: number; schoolNetMinor: number; parentExtraMinor: number; serviceFeeMinor: number; platformNetMinor: number;
 }
@@ -268,7 +279,7 @@ export async function settleFeePayment(reference: string, webhookAmount: number,
   const pref = db.doc(`${FEE_COL.payments}/${reference}`);
   const p = (await pref.get()).data() as PaymentDoc | undefined;
   if (!p) { await alertOps("PLAN_MISMATCH", `school fee charge ${reference} has no record`); return "rejected"; }
-  if (p.status === "success") return "ignored";
+  if (p.status === "success") { await recordDeskCommission(p, now); return "ignored"; } // a replay heals a missed desk record
 
   const v = await verifyCharge(reference);
   if (!v.ok) { await alertOps("PAYMENT_UNVERIFIED", `Paystack does not confirm ${reference}`); return "rejected"; }
@@ -311,6 +322,7 @@ export async function settleFeePayment(reference: string, webhookAmount: number,
         tx.create(db.doc(`${FEE_COL.notifications}/${reference}`), { kind: "receipt", status: "queued", to: p.payerPhone, receiptNo, schoolId: p.schoolId, studentId: p.studentId, createdAt: now });
         return "credited" as const;
       });
+      await recordDeskCommission(p, now);
       return out;
     } catch (e) {
       if (isExists(e) && attempt < 2) continue; // receipt number collision: pick another
@@ -318,6 +330,18 @@ export async function settleFeePayment(reference: string, webhookAmount: number,
     }
   }
   return "rejected";
+}
+
+/**
+ * The desk already received its share through the Paystack split; this tells the Desk ledger (Earnings screen, payment SMS).
+ * gross = the company's service fee, so the ledger's commission equals the split share. Create-only and never throws.
+ */
+async function recordDeskCommission(p: PaymentDoc, now: number): Promise<void> {
+  if (!p.deskAgentId || !(Number(p.deskShareMinor) > 0)) return;
+  await writeDeskEventResilient({
+    eventId: `school_fee_${p.reference}`, type: "school_fee", product: "school", entityKey: `school:${p.schoolId}`,
+    agentId: p.deskAgentId, paystackRef: p.reference, grossMinor: p.serviceFeeMinor, feeMinor: 0, agentSharePct: Number(p.deskSharePct), paidAt: p.paidAt ?? now,
+  });
 }
 
 export async function markFeePaymentFailed(reference: string, reason: unknown): Promise<void> {

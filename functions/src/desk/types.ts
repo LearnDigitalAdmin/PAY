@@ -2,7 +2,7 @@
 import type { Product, Rank } from "./config";
 
 export type DeskEventType =
-  | "sms_purchase" | "subscription_payment" | "report_purchase" | "rent_payment" | "refund";
+  | "sms_purchase" | "subscription_payment" | "report_purchase" | "rent_payment" | "school_fee" | "refund";
 
 /**
  * Create-only facts written by PAY AFTER a split charge succeeds.

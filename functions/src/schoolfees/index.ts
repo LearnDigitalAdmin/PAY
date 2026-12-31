@@ -1,6 +1,7 @@
 /** `schoolFeeApi`: one HTTPS endpoint for the Shule Yangu fee flow (called by the WhatsApp bot with an HMAC signature). */
-import { onRequest } from "firebase-functions/v2/https";
+import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
 import { BUNDLE_SECRETS } from "../secretsBundle";
+import { deskFeeAction } from "./desk";
 import { SCHOOLFEE_API_KEY, verifyRequest } from "./auth";
 import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { JOB_QUEUE } from "../scheduler/jobOptions";
@@ -59,3 +60,17 @@ export const schoolFeeApi = onRequest(
 /** Retries receipt / alert SMS that were waiting for message tokens (or failed), every 10 minutes. Added to the single scheduler hub. */
 export const jobSchoolFeeNotify = onTaskDispatched({ ...JOB_QUEUE, timeoutSeconds: 300, memory: "256MiB", secrets: BUNDLE_SECRETS },
   async () => { console.log("jobSchoolFeeNotify", await processFeeNotifications(40, Date.now() + 240_000)); });
+
+/** Desk dashboard counter (DESK web app). Signed-in, approved desk agents only; see desk.ts. */
+export const schoolFeeDesk = onCall(
+  { region: "africa-south1", secrets: BUNDLE_SECRETS, memory: "512MiB", timeoutSeconds: 90, maxInstances: 10 },
+  async (req) => {
+    if (!req.auth) throw new HttpsError("unauthenticated", "Please sign in.");
+    try {
+      return await deskFeeAction(req.auth.uid, (req.data ?? {}) as Record<string, unknown>);
+    } catch (e) {
+      console.error("schoolFeeDesk failed:", (e as Error)?.message);
+      throw new HttpsError("internal", "Something went wrong. Please try again.");
+    }
+  },
+);
