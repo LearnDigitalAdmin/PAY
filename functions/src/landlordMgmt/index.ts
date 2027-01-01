@@ -215,7 +215,7 @@ export async function onLandlordRentPaid(db: admin.firestore.Firestore, p: { ref
     const { r, deductions, takenMinor } = out; const c = lp.plan.commissionMinor; const net = lp.plan.rentMinor - c - takenMinor;
     const left = deductions.filter((d) => d.status === "open").reduce((s, d) => s + d.remainingMinor, 0);
     await lref.set({ reference, key, rootId: r.rootId, propertyId: lp.propertyId, mode: lp.mode, rentMinor: lp.plan.rentMinor, commissionMinor: c, deductionsMinor: takenMinor, landlordMinor: net, deductionsLeftMinor: left,
-      billingMonth: String(tx.billingMonth || nowIso().slice(0, 7)), applied: lp.plan.applied.map((x) => ({ label: x.label, flag: x.flag, amountMinor: x.amountMinor })), collectionCostMinor: Number(tx.collectionCostMinor) || 0,
+      billingMonth: String(tx.billingMonth || nowIso().slice(0, 7)), applied: lp.plan.applied.map((x) => ({ id: x.id, label: x.label, flag: x.flag, amountMinor: x.amountMinor, ...(x.vatMinor ? { vatMinor: x.vatMinor } : {}) })), collectionCostMinor: Number(tx.collectionCostMinor) || 0,
       // Books balance: rent = landlord + commission + deductions; the agency's money = commission + deductions - what Paystack/platform cost.
       agencyNetMinor: c + takenMinor - (Number(tx.collectionCostMinor) || 0), balanced: lp.plan.rentMinor === net + c + takenMinor, status: lp.direct ? "settled_direct" : r.selfPaid ? "agency_held" : "owed", rentPartMinor: lp.plan.baseMinor, billsPartMinor: lp.plan.billsMinor, unit: String(tx.unitNumber || ""), createdAt: nowIso() }, { merge: true });
     const unit = String(tx.unitNumber || (await db.doc(`users/${r.rootId}/invoices/${tx.invoiceId}`).get()).data()?.unitNumber || "");

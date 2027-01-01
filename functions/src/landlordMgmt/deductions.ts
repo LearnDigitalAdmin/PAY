@@ -3,10 +3,10 @@
 // capped by what is left of the rent, so a deduction that does not fit is CARRIED OVER to the next payment (never lost, never negative).
 /** flag: "agency_fee" = the agency's own income; "third_party" = a cost the agency pays on the landlord's behalf (money it holds and passes on). */
 export type DeductionFlag = "agency_fee" | "third_party";
-export interface Deduction { id: string; label: string; flag?: DeductionFlag; totalMinor: number; remainingMinor: number; createdAt: string; status: "open" | "cleared" | "cancelled" }
+export interface Deduction { id: string; label: string; flag?: DeductionFlag; totalMinor: number; remainingMinor: number; createdAt: string; status: "open" | "cleared" | "cancelled"; vatRate?: number }
 export interface CutPlan {
   rentMinor: number; commissionPct: number; commissionMinor: number;
-  applied: { id: string; label: string; flag: DeductionFlag; amountMinor: number }[];
+  applied: { id: string; label: string; flag: DeductionFlag; amountMinor: number; vatMinor?: number }[];
   /** What commission and deductions were sized on (the rent part of the payment) and the bills part that passes through untouched. */
   baseMinor: number; billsMinor: number;
   deductionsMinor: number; landlordMinor: number; carriedMinor: number;
@@ -27,7 +27,7 @@ export function planCut(paymentMinor: number, commissionPct: number, deductions:
   for (const d of open) {
     if (room <= 0) break;
     const take = Math.min(room, d.remainingMinor);
-    applied.push({ id: d.id, label: d.label, flag: d.flag ?? "third_party", amountMinor: take }); room -= take;
+    applied.push({ id: d.id, label: d.label, flag: d.flag ?? "third_party", amountMinor: take, ...(d.vatRate ? { vatMinor: Math.round(take * d.vatRate) } : {}) }); room -= take;
   }
   const deductionsMinor = applied.reduce((s, a) => s + a.amountMinor, 0);
   const carriedMinor = open.reduce((s, d) => s + d.remainingMinor, 0) - deductionsMinor;

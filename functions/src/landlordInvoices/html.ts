@@ -1,15 +1,38 @@
 // A4 invoice. The <!--sig/id/date:role--> markers are filled by signing/render.composeHtml.
-import { lineMinor, manualMinor, type Item, type Payment } from "./calc";
+import { lineMinor, lineSplit, manualMinor, thirdOf, type Item, type Payment, type Payout } from "./calc";
 
 export interface Issuer { name: string; address: string; phone: string; email: string; pin: string; accent: string; logo: string }
 export interface Doc {
   number: string; status: string; issuedOn: string; dueDate: string; propertyName: string; notes: string; payTo: string; vatPct: number;
   landlord: { name: string; phone: string; email: string; kraPin: string };
-  items: Item[]; payments: Payment[]; subtotalMinor: number; vatMinor: number; totalMinor: number; deductedMinor: number; version: number;
+  items: Item[]; payments: Payment[]; payouts?: Payout[]; feeType?: string; subtotalMinor: number; vatMinor: number; totalMinor: number; deductedMinor: number; version: number;
 }
 const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const money = (m: number): string => (m / 100).toLocaleString("en-KE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const METHOD: Record<string, string> = { mpesa: "M-Pesa", bank: "Bank", cash: "Cash", cheque: "Cheque", rent_deduction: "Deducted from rent", advance: "Advance applied" };
+
+const head = `<thead><tr><th>DESCRIPTION</th><th class="r">QTY</th><th class="r">UNIT PRICE (KES)</th><th class="r">AMOUNT (KES)</th></tr></thead>`;
+const VAT: Record<string, string> = { inclusive: "VAT included", exclusive: "plus VAT", exempt: "VAT exempt" };
+function linesHtml(d: Doc): string {
+  const table = (items: Item[]) => `<table class="items">${head}<tbody>${items.map((i) => {
+    const note = [i.detail, i.kind === "third_party" ? `Paid to: ${i.payee}` : VAT[i.vat ?? ""]].filter(Boolean).map(esc).join(" · ");
+    return `<tr><td><b>${esc(i.description)}</b>${note ? `<div class="m">${note}</div>` : ""}</td><td class="r">${i.qty}</td><td class="r">${money(i.unitMinor)}</td><td class="r">${money(lineMinor(i))}</td></tr>`; }).join("")}</tbody></table>`;
+  const third = d.items.filter((i) => i.kind === "third_party"), own = d.items.filter((i) => i.kind !== "third_party");
+  if (!third.length) return table(own);
+  return `${own.length ? `<div class="cap">Our goods and services</div>${table(own)}` : ""}<div class="box"><div class="cap">Third-party costs we handle on your behalf</div>${table(third)}</div>`;
+}
+function summary(d: Doc): string {
+  const row = (k: string, v: number) => `<tr><td>${k}</td><td class="r">${money(v)}</td></tr>`;
+  const third = thirdOf(d);
+  if (!d.items.some((i) => i.kind)) return row("Subtotal", d.subtotalMinor) + (d.vatPct ? row(`VAT (${d.vatPct}%)`, d.vatMinor) : "") + row("<b>Total</b>", d.totalMinor);
+  const ownNet = d.items.filter((i) => i.kind !== "third_party").reduce((s, i) => s + lineSplit(i, d.vatPct).netMinor, 0);
+  return row("Our charges excl. VAT", ownNet) + (d.vatMinor ? row(`VAT (${d.vatPct}%)`, d.vatMinor) : "") + (third ? row("Third-party costs", third) : "") + row("<b>Total</b>", d.totalMinor);
+}
+function payoutsHtml(d: Doc): string {
+  const p = (d.payouts ?? []).filter((x) => !x.reversed && x.kind === "third_party");
+  if (!p.length) return "";
+  return `<div class="box"><div class="cap">Paid to third parties</div><table>${p.map((x) => `<tr><td class="m" style="width:90px">${esc(x.date)}</td><td>${esc(x.to)} · ${esc(METHOD[x.method] ?? x.method)}${x.ref ? ` · ${esc(x.ref)}` : ""}</td><td class="r">${money(x.amountMinor)}</td></tr>`).join("")}</table></div>`;
+}
 
 export function invoiceHtml(d: Doc, b: Issuer, qr: string, link: string): string {
   const a = /^#[0-9a-fA-F]{6}$/.test(b.accent) ? b.accent : "#0F4C5C";
@@ -36,9 +59,9 @@ export function invoiceHtml(d: Doc, b: Issuer, qr: string, link: string): string
 <div class="meta"><div><div class="cap">Bill to (landlord)</div><b>${esc(d.landlord.name)}</b><div class="m">${[d.landlord.email, d.landlord.phone, d.landlord.kraPin && `PIN: ${d.landlord.kraPin}`].filter(Boolean).map(esc).join("<br>")}</div></div>
 <div><div class="cap">Property</div><b>${esc(d.propertyName)}</b></div>
 <div class="r"><span class="m">Issued</span> <b>${esc(d.issuedOn || "-")}</b><br><span class="m">Due</span> <b>${esc(d.dueDate)}</b></div></div>
-<table class="items"><thead><tr><th>DESCRIPTION</th><th class="r">QTY</th><th class="r">UNIT PRICE (KES)</th><th class="r">AMOUNT (KES)</th></tr></thead><tbody>
-${d.items.map((i) => `<tr><td><b>${esc(i.description)}</b>${i.detail ? `<div class="m">${esc(i.detail)}</div>` : ""}</td><td class="r">${i.qty}</td><td class="r">${money(i.unitMinor)}</td><td class="r">${money(lineMinor(i))}</td></tr>`).join("")}</tbody></table>
-<table class="tot">${sum("Subtotal", money(d.subtotalMinor))}${d.vatPct ? sum(`VAT (${d.vatPct}%)`, money(d.vatMinor)) : ""}${sum("<b>Total</b>", `<b>${money(d.totalMinor)}</b>`)}${paid ? sum("Less: paid / deducted", `-${money(paid)}`) : ""}${sum("Balance due", `KES ${money(balance)}`, true)}</table>
+${linesHtml(d)}
+<table class="tot">${summary(d)}${paid ? sum("Less: paid / deducted", `-${money(paid)}`) : ""}${sum("Balance due", `KES ${money(balance)}`, true)}</table>
+${payoutsHtml(d)}
 ${pays.length ? `<div class="box"><div class="cap">Payments and credits</div><table>${pays.map(([dt, m, v]) => `<tr><td class="m" style="width:90px">${esc(dt)}</td><td>${esc(m)}</td><td class="r">${money(v)}</td></tr>`).join("")}</table></div>` : ""}
 ${d.payTo ? `<div class="box"><div class="cap">How to pay</div>${esc(d.payTo).replace(/&#10;/g, "<br>")}</div>` : ""}
 ${d.notes ? `<div class="box"><div class="cap">Notes</div>${esc(d.notes).replace(/&#10;/g, "<br>")}</div>` : ""}

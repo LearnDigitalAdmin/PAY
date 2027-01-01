@@ -19,7 +19,7 @@ import { staffSigner } from "../signing/staff";
 import { autoSign } from "../signing/auto";
 import { composeHtml } from "../signing/render";
 import { docFileName } from "../lease/fileName";
-import { capQueued, emailAllowed, manualMinor, queuedMinor, stateOf, takenMinor, totals, type Ded, type Item, type Payment } from "./calc";
+import { capQueued, emailAllowed, manualMinor, queuedMinor, stateOf, takenMinor, totals, ledger, thirdOf, type Ded, type Inv, type Item, type Payment, type Payout } from "./calc";
 import { invoiceHtml, type Doc, type Issuer } from "./html";
 
 const INV = "pmsLandlordInvoices", ADV = "pmsLandlordAdvances", RECS = "pmsLandlords", LINKS = "leaseLinks";
@@ -96,8 +96,9 @@ async function mutate(db: Db, id: string, fn: (inv: Rec, deds: Ded[], adv: numbe
     const busy = Object.values((rec?.reservations ?? {}) as Rec).some((v: any) => Date.now() - Number(v.at) < 30 * 60_000 && v.applied.some((x: any) => inv.deductionIds.includes(x.id)));
     if (touches && busy) stop("A rent payment that covers this invoice is in progress. Try again in 30 minutes.");
     inv.deductedMinor = takenMinor(deds, inv.deductionIds);
+    inv.deductedThirdMinor = takenMinor(deds.filter((x) => x.flag === "third_party"), inv.deductionIds);
     const out = fn(inv, deds, adv);
-    t.update(ref, { deductedMinor: inv.deductedMinor, ...(out.inv ?? {}), updatedAt: nowIso() });
+    t.update(ref, { deductedMinor: inv.deductedMinor, deductedThirdMinor: inv.deductedThirdMinor, ...(out.inv ?? {}), updatedAt: nowIso() });
     if (out.deds && rec) t.update(rref, { deductions: out.deds, updatedAt: nowIso() });
     if (out.advDelta) t.set(aref, { balanceMinor: adv + out.advDelta, rootId: inv.rootId, propertyId: inv.propertyId, updatedAt: nowIso() }, { merge: true });
   });
@@ -122,17 +123,21 @@ async function deliver(db: Db, inv: Rec, bytes: Buffer, channels: string[], mayE
   return out;
 }
 
-function readForm(d: Rec): Rec {
+function readForm(d: Rec, vatRegistered: boolean): Rec {
   const items: Item[] = (Array.isArray(d.items) ? d.items : []).slice(0, 60).map((x: Rec) => ({
     description: str(String(x?.description ?? ""), "item description", 120), detail: text(x?.detail, 200),
-    qty: Number(x?.qty) > 0 && Number(x.qty) <= 100000 ? Math.round(Number(x.qty) * 100) / 100 : bad("Quantity must be above 0."), unitMinor: minor(x?.unitPrice) }));
+    qty: Number(x?.qty) > 0 && Number(x.qty) <= 100000 ? Math.round(Number(x.qty) * 100) / 100 : bad("Quantity must be above 0."), unitMinor: minor(x?.unitPrice),
+    kind: ["goods", "service", "third_party"].includes(x?.kind) ? x.kind : "service", payee: text(x?.payee, 120),
+    // A pass-through carries none of our VAT, and an unregistered business charges none.
+    vat: x?.kind === "third_party" || !vatRegistered ? "none" : ["inclusive", "exclusive", "exempt"].includes(x?.vat) ? x.vat : "inclusive" }));
+  if (items.some((i) => i.kind === "third_party" && !i.payee)) bad("Name who is paid on each third-party line.");
   if (!items.length) bad("Add at least one item.");
   const vatPct = Math.min(30, Math.max(0, Number(d.vatPct) || 0));
   const phone = text(d.landlord?.phone, 20).replace(/[\s-]/g, "").replace(/^0(?=[17]\d{8}$)/, "+254"), email = text(d.landlord?.email, 120).toLowerCase();
   if (phone && !/^\+\d{8,15}$/.test(phone)) bad("Landlord phone is not valid.");
   if (email && !isEmail(email)) bad("Landlord email is not valid.");
   return { items, vatPct, ...totals(items, vatPct), dueDate: isDate(d.dueDate) ? d.dueDate : bad("Pick a due date."), notes: text(d.notes, 1000), payTo: text(d.payTo, 400),
-    feeType: d.feeType === "third_party" ? "third_party" : "agency_fee",
+    feeType: items.every((i) => i.kind === "third_party") ? "third_party" : "agency_fee",
     landlord: { name: str(String(d.landlord?.name ?? ""), "landlord name", 120), phone, email, kraPin: text(d.landlord?.kraPin, 20) } };
 }
 
@@ -156,7 +161,7 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
     const audit = async (i: Rec, what: string) => { const e = auditEntry(db, a.rootId, { actor: actorRef(a), officeId: i.officeId, action: `invoice.${op}`, entity: { kind: "landlordInvoice", id: i.id } as any, summary: `${what} ${i.number} ${i.propertyName}` } as any); await e.ref.set(e.data); };
     const done = async (id: string) => ({ invoice: view((await db.doc(`${INV}/${id}`).get()).data()!) });
 
-    if (op === "caps") return { email: mayEmail, canManage: (MANAGE as readonly string[]).includes(a.role), owner: a.role === "owner" };
+    if (op === "caps") return { email: mayEmail, canManage: (MANAGE as readonly string[]).includes(a.role), owner: a.role === "owner", vatRegistered: a.root.vatRegistered === true };
     if (op === "properties") {
       const [ps, rs, as] = await Promise.all([db.collection(`users/${a.rootId}/properties`).limit(500).get(),
         db.collection(RECS).where("rootId", "==", a.rootId).limit(1000).get(), db.collection(ADV).where("rootId", "==", a.rootId).limit(1000).get()]);
@@ -179,8 +184,21 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
     }
 
     requireRole(a, ...MANAGE);
+    if (op === "vatSetting") {
+      if (a.role !== "owner") throw forbidden();
+      await db.doc(`users/${a.rootId}`).set({ vatRegistered: d.on === true }, { merge: true });
+      return { vatRegistered: d.on === true };
+    }
+    if (op === "ledger") {
+      const month = /^\d{4}-\d{2}$/.test(String(d.month)) ? String(d.month) : bad("Pick a month.");
+      const s = await db.collection(INV).where("rootId", "==", a.rootId).limit(2000).get();
+      const list = s.docs.map((x) => x.data()).filter((x) => mine(x) && (!d.officeId || x.officeId === d.officeId)).map((x) => ({ ...x, landlordName: x.landlord.name }) as unknown as Inv);
+      const cs = await db.collection("pmsLandlordLedger").where("rootId", "==", a.rootId).limit(5000).get();
+      const cuts = cs.docs.flatMap((x) => { const r = x.data(); return ((r.applied ?? []) as Rec[]).map((p) => ({ label: String(p.label), amountMinor: Number(p.amountMinor) || 0, vatMinor: p.vatMinor, date: String(r.createdAt ?? "").slice(0, 10), ref: String(r.reference ?? "") })); });
+      return ledger(list, month, a.root.internal === true ? "SAMUHIA" : "Us", cuts);
+    }
     if (op === "save") {
-      const form = readForm(d);
+      const form = readForm(d, a.root.vatRegistered === true);
       if (!d.id) {
         const { pid, p, officeId } = await property(d.propertyId); const id = randomUUID();
         await db.doc(`${INV}/${id}`).set({ id, rootId: a.rootId, officeId, propertyId: pid, propertyName: String(p.name || "Property").slice(0, 120), ...form,
@@ -191,6 +209,8 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
       const changed = old.status === "issued" && JSON.stringify([old.items, old.vatPct, old.landlord, old.dueDate, old.notes, old.payTo]) !== JSON.stringify([form.items, form.vatPct, form.landlord, form.dueDate, form.notes, form.payTo]);
       await mutate(db, old.id, (inv, deds) => {
         if (form.totalMinor < manualMinor(inv.payments) + inv.deductedMinor) stop("The total cannot be less than what has already been paid.");
+        const out = ((inv.payouts ?? []) as Payout[]).filter((p) => !p.reversed && p.kind === "third_party").reduce((s, p) => s + p.amountMinor, 0);
+        if (out > thirdOf(form as any)) stop("Third-party lines cannot be less than what has already been paid out.");
         if (!changed) return { inv: form };
         // The landlord agreed to the earlier amount: unqueue, and let staff queue the new balance.
         return { deds: capQueued(deds, inv.deductionIds, 0), inv: { ...form, version: inv.version + 1,
@@ -249,13 +269,29 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
         const p = (i.payments as Payment[]).find((x) => x.id === d.paymentId && !x.reversed) ?? bad("Payment not found.");
         return { inv: { payments: i.payments.map((x: Payment) => (x.id === p.id ? { ...x, reversed: `${nowIso()} ${a.uid}` } : x)) }, advDelta: p.method === "advance" ? p.amountMinor : 0 };
       }, false);
+    } else if (op === "payout") {
+      const amt = minor(d.amount), vat = d.inputVat ? minor(d.inputVat) : 0;
+      const p: Payout = { id: randomUUID().slice(0, 8), kind: d.kind === "supplier" ? "supplier" : "third_party", date: isDate(d.date) ? String(d.date) : today(),
+        to: str(String(d.to ?? ""), "who was paid", 120), method: ["mpesa", "bank", "cash", "cheque"].includes(d.method) ? d.method : bad("Pick how it was paid."),
+        ref: text(d.ref, 60), amountMinor: amt, inputVatMinor: d.kind === "supplier" && a.root.vatRegistered === true && vat < amt ? vat : 0, etimsRef: text(d.etimsRef, 60), by: a.uid, at: nowIso() };
+      await mutate(db, inv.id, (i) => {
+        const done = ((i.payouts ?? []) as Payout[]).filter((x) => !x.reversed && x.kind === "third_party").reduce((s, x) => s + x.amountMinor, 0);
+        if (p.kind === "third_party" && done + amt > thirdOf(i as any)) bad(`Only ${kes(Math.max(0, thirdOf(i as any) - done))} of third-party lines is left to pay.`);
+        return { inv: { payouts: [...(i.payouts ?? []), p] } };
+      }, false);
+    } else if (op === "reversePayout") {
+      await mutate(db, inv.id, (i) => ({ inv: { payouts: ((i.payouts ?? []) as Payout[]).map((x) => (x.id === d.payoutId && !x.reversed ? { ...x, reversed: `${nowIso()} ${a.uid}` } : x)) } }), false);
     } else if (op === "queueRent") {
       if ((await recRef(db, inv).get()).data()?.status !== "active") stop("This property has no active landlord agreement to deduct under.");
       await mutate(db, inv.id, (i, deds) => {
         if (queuedMinor(deds, i.deductionIds) > 0) stop("Already queued for deduction from rent.");
         const bal = balanceOf(i); if (bal <= 0) stop("Nothing left to pay.");
-        const ded: Ded = { id: `inv${randomUUID().slice(0, 10)}`, label: `Invoice ${i.number}`, flag: i.feeType, totalMinor: bal, remainingMinor: bal, createdAt: nowIso(), status: "open" };
-        return { deds: [...deds, ded], inv: { deductionIds: [...i.deductionIds, ded.id] } };
+        const third = thirdOf(i as any), own = i.totalMinor - third, paid = i.totalMinor - bal, t = Math.max(0, third - paid);
+        const mk = (amt: number, flag: "agency_fee" | "third_party", label: string, vat: number): Ded & { vatRate: number } =>
+          ({ id: `inv${randomUUID().slice(0, 10)}`, label, flag, vatRate: vat, totalMinor: amt, remainingMinor: amt, createdAt: nowIso(), status: "open" });
+        const add = [...(t > 0 ? [mk(t, "third_party", `Invoice ${i.number} (third party)`, 0)] : []),
+          ...(bal - t > 0 ? [mk(bal - t, "agency_fee", `Invoice ${i.number}`, own > 0 ? i.vatMinor / own : 0)] : [])];
+        return { deds: [...deds, ...add], inv: { deductionIds: [...i.deductionIds, ...add.map((x) => x.id)] } };
       }, false);
     } else if (op === "unqueueRent") {
       await mutate(db, inv.id, (i, deds) => ({ deds: capQueued(deds, i.deductionIds, 0) }), true);
@@ -263,6 +299,7 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
       const reason = str(String(d.reason ?? ""), "reason", 200);
       await mutate(db, inv.id, (i, deds) => {
         if (manualMinor(i.payments) + i.deductedMinor > 0) stop("Reverse the payments first. An invoice with money deducted from rent cannot be voided.");
+        if (((i.payouts ?? []) as Payout[]).some((p) => !p.reversed)) stop("Reverse the payouts first.");
         return { deds: capQueued(deds, i.deductionIds, 0), inv: { status: "void", voidReason: reason } };
       }, true);
     } else bad("Unknown op.");
@@ -281,7 +318,8 @@ export const pmsInvoiceSync = onDocumentUpdated({ region: REGION, document: `${R
     if (i.propertyId !== after.propertyId || i.status !== "issued" || !i.deductionIds.length) continue;
     const deductedMinor = takenMinor(after.deductions ?? [], i.deductionIds);
     if (deductedMinor === i.deductedMinor) continue;
-    await doc.ref.update({ deductedMinor, updatedAt: nowIso() });
+    const deductedThirdMinor = takenMinor((after.deductions ?? []).filter((x: Ded) => x.flag === "third_party"), i.deductionIds);
+    await doc.ref.update({ deductedMinor, deductedThirdMinor, updatedAt: nowIso() });
     await publish(db, i.id);
   }
 });
