@@ -28,13 +28,14 @@ export function maskSnapshot(open: Snapshot, level: MaskLevel): Snapshot {
   if (level === "open") return open;
 
   if (level === "tenant") {
-    return { ...open, tenants: open.tenants.map((t) => ({ ...t, name: maskName(t.name), phone: maskPhone(t.phone) })) };
+    return { ...open, invoices: undefined, tenants: open.tenants.map((t) => ({ ...t, name: maskName(t.name), phone: maskPhone(t.phone) })) };
   }
 
   // full: everything masked. At most 5 placeholder rows, never the real list.
   const masked = maskAllN({ ...open, tenants: [] as TenantRow[] });
   return {
     ...masked,
+    invoices: undefined,
     property: { ...masked.property, name: maskName(open.property.name), address: open.property.address ? "••••••••" : null },
     tenants: open.tenants.slice(0, 5).map(maskedRow),
     summary: {

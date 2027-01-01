@@ -25,6 +25,8 @@ export interface CalcInput {
   transcripts: Record<string, RawTranscript>;
   /** Deductions recovered under the landlord agreement, KES by month (estimate only; an issued transcript already lists them). */
   recovered?: Record<string, number>;
+  recoveredLines?: Record<string, { label: string; amount: number }[]>;
+  landlordInvoices?: Snapshot["invoices"];
   /** Opaque, stable per-tenant reference (never the real id). */
   tenantRef: (tenantId: string) => string;
   now?: Date;
@@ -61,7 +63,7 @@ export function totalsFor(invoices: RawInvoice[], ratePct: number): Totals {
 const STATEMENT_STATUS = new Set(["draft", "finalized", "sent", "acknowledged"]);
 
 /** The agent's statement for a month: their transcript when they issued one, otherwise a clearly-labelled estimate. */
-export function statementFor(t: Totals, transcript: RawTranscript | undefined, ratePct: number, lang: Lang, recovered = 0): Statement {
+export function statementFor(t: Totals, transcript: RawTranscript | undefined, ratePct: number, lang: Lang, recovered = 0, lines: { label: string; amount: number }[] = []): Statement {
   if (transcript && transcript.items.length) {
     const items: StatementItem[] = [...transcript.items]
       .sort((a, b) => a.sortOrder - b.sortOrder)
@@ -81,7 +83,8 @@ export function statementFor(t: Totals, transcript: RawTranscript | undefined, r
     items: [
       { label: s.collectedLine, kind: "income", amount: money(t.collected) },
       { label: s.commissionLine(ratePct), kind: "deduction", amount: money(t.commissionOnCollected) },
-      ...(recovered > 0 ? [{ label: lang === "sw" ? "Makato yaliyokubaliwa" : "Agreed deductions recovered", kind: "deduction" as const, amount: money(recovered) }] : []),
+      ...(lines.length ? lines.map((l) => ({ label: l.label, kind: "deduction" as const, amount: money(round2(l.amount)) }))
+        : recovered > 0 ? [{ label: lang === "sw" ? "Makato yaliyokubaliwa" : "Agreed deductions recovered", kind: "deduction" as const, amount: money(recovered) }] : []),
     ],
     income: money(t.collected), deductions: money(t.commissionOnCollected + recovered), netPayable: money(t.collected - t.commissionOnCollected - recovered),
   };
@@ -96,7 +99,7 @@ export function buildOpenSnapshot(input: CalcInput): Snapshot {
 
   const invoicesM = input.invoices.filter((i) => i.billingMonth === month);
   const totals = totalsFor(invoicesM, ratePct);
-  const statement = statementFor(totals, transcripts[month], ratePct, lang, input.recovered?.[month] ?? 0);
+  const statement = statementFor(totals, transcripts[month], ratePct, lang, input.recovered?.[month] ?? 0, input.recoveredLines?.[month]);
 
   // ---- tenants ----
   const byTenant = new Map<string, RawInvoice[]>();
@@ -167,7 +170,7 @@ export function buildOpenSnapshot(input: CalcInput): Snapshot {
   const months = Array.from(new Set([...input.invoices.map((i) => i.billingMonth), ...Object.keys(transcripts)])).sort().reverse();
 
   return {
-    schema: 1, ownerId, month,
+    invoices: input.landlordInvoices, schema: 1, ownerId, month,
     generatedAt: (input.now ?? new Date()).toISOString(),
     mask: { level: "open", reason: "locked", unlockedUntil: null, canUnlock: true },
     property: { name: property.name, address: property.address, maxUnits: count(maxUnits), commissionRatePct: pct(ratePct), managedByAgency: property.managedByAgency },

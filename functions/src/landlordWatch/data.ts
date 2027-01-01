@@ -1,3 +1,4 @@
+import type { Snapshot } from "./types";
 // Read-only access to the landlord's rental data (Firestore, default project). Nothing here writes.
 import { createHash } from "crypto";
 import type * as admin from "firebase-admin";
@@ -49,6 +50,8 @@ export interface Bundle {
   tenants: RawTenant[]; invoices: RawInvoice[]; payments: RawPayment[]; transcripts: Record<string, RawTranscript>;
   /** Landlord-agreement deductions actually recovered from rent, KES by billing month (agency landlord management). */
   recovered: Record<string, number>;
+  recoveredLines: Record<string, { label: string; amount: number }[]>;
+  landlordInvoices: NonNullable<Snapshot["invoices"]>;
 }
 
 /** Everything the calculation engine needs for one property. Restricted tenants (and their invoices) are left out. */
@@ -112,11 +115,30 @@ export async function loadBundle(db: Db, ref: OwnerRef, month: string): Promise<
   });
 
   const recovered: Record<string, number> = {};
+  const recoveredLines: Record<string, { label: string; amount: number }[]> = {};
   try {
     const lg = await db.collection("pmsLandlordLedger").where("key", "==", `${ref.userId}_${ref.propertyId}`).limit(1500).get();
-    lg.forEach((d) => { const x = d.data(); if (x.billingMonth && x.deductionsMinor > 0) recovered[x.billingMonth] = (recovered[x.billingMonth] ?? 0) + x.deductionsMinor / 100; });
+    lg.forEach((d) => {
+      const x = d.data(); if (!x.billingMonth || !(x.deductionsMinor > 0)) return;
+      recovered[x.billingMonth] = (recovered[x.billingMonth] ?? 0) + x.deductionsMinor / 100;
+      // A clamped deduction takes less than planned, so lines are scaled to what was really taken.
+      const applied = (x.applied ?? []) as { label: string; amountMinor: number }[], planned = applied.reduce((n, p) => n + p.amountMinor, 0);
+      for (const p of applied) (recoveredLines[x.billingMonth] ??= []).push({ label: p.label, amount: (p.amountMinor / 100) * (x.deductionsMinor / (planned || 1)) });
+    });
   } catch { /* optional */ }
-  return { tenants, invoices, payments, transcripts, recovered };
+  const landlordInvoices: NonNullable<Snapshot["invoices"]> = [];
+  try {
+    const li = await db.collection("pmsLandlordInvoices").where("rootId", "==", ref.userId).limit(2000).get();
+    const base = (process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l").replace(/\/+$/, "");
+    li.forEach((d) => {
+      const i = d.data(); if (String(i.propertyId) !== ref.propertyId || i.status !== "issued") return;
+      const paid = (i.payments ?? []).filter((p: { reversed?: string }) => !p.reversed).reduce((n: number, p: { amountMinor: number }) => n + p.amountMinor, 0) + (i.deductedMinor || 0);
+      landlordInvoices.push({ number: String(i.number), date: String(i.issuedOn), dueDate: String(i.dueDate), total: i.totalMinor / 100, paid: paid / 100, balance: Math.max(0, i.totalMinor - paid) / 100,
+        payBy: i.payBy === "rent" ? "rent" : "direct", link: i.shortCode ? `${base}/${i.shortCode}` : null,
+        items: (i.items ?? []).map((x: { description: string; qty: number; unitMinor: number }) => ({ label: String(x.description), qty: x.qty, unit: x.unitMinor / 100 })) });
+    });
+  } catch { /* optional */ }
+  return { tenants, invoices, payments, transcripts, recovered, recoveredLines, landlordInvoices: landlordInvoices.sort((a, b) => b.date.localeCompare(a.date)).slice(0, 50) };
 }
 
 /** Cheap change detector for cached snapshots: a short hash of the agent's transcript for the month (1 read). */

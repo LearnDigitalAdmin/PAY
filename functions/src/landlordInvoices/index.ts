@@ -104,6 +104,29 @@ async function mutate(db: Db, id: string, fn: (inv: Rec, deds: Ded[], adv: numbe
   });
 }
 
+const payByOf = (i: Rec, deds: Ded[]): string => i.payBy ?? (queuedMinor(deds, i.deductionIds) > 0 ? "rent" : "direct");
+const needAgreement = async (db: Db, i: Rec): Promise<void> => { if ((await recRef(db, i).get()).data()?.status !== "active") stop("This property has no active landlord agreement to deduct under."); };
+/** Makes the rent queue match "pay by": the whole balance for rent, nothing for direct. Direct part-payments shrink it. */
+async function syncQueue(db: Db, id: string): Promise<void> {
+  const i = (await db.doc(`${INV}/${id}`).get()).data() as Rec, rec = (await recRef(db, i).get()).data();
+  const deds: Ded[] = rec?.deductions ?? [];
+  const want = (x: Rec, ds: Ded[]): number => (x.status === "issued" && payByOf(x, ds) === "rent" ? balanceOf(x) : 0);
+  await mutate(db, id, (x, ds) => {
+    const target = want(x, ds), queued = queuedMinor(ds, x.deductionIds), payBy = payByOf(x, ds);
+    if (queued > target) return { deds: capQueued(ds, x.deductionIds, target), inv: { payBy } };
+    const add = target - queued;
+    if (!add || rec?.status !== "active") return { inv: { payBy } };
+    const third = thirdOf(x as any), own = x.totalMinor - third;
+    const queuedThird = queuedMinor(ds.filter((q) => q.flag === "third_party"), x.deductionIds);
+    const t = Math.min(add, Math.max(0, third - (x.totalMinor - balanceOf(x)) - queuedThird));
+    const mk = (amt: number, flag: "agency_fee" | "third_party", label: string, vat: number): Ded & { vatRate: number } =>
+      ({ id: `inv${randomUUID().slice(0, 10)}`, label, flag, vatRate: vat, totalMinor: amt, remainingMinor: amt, createdAt: nowIso(), status: "open" });
+    const more = [...(t > 0 ? [mk(t, "third_party", `Invoice ${x.number} (third party)`, 0)] : []),
+      ...(add - t > 0 ? [mk(add - t, "agency_fee", `Invoice ${x.number}`, own > 0 ? x.vatMinor / own : 0)] : [])];
+    return { deds: [...ds, ...more], inv: { payBy, deductionIds: [...x.deductionIds, ...more.map((m) => m.id)] } };
+  }, queuedMinor(deds, i.deductionIds) > want(i, deds));
+}
+
 async function deliver(db: Db, inv: Rec, bytes: Buffer, channels: string[], mayEmail: boolean): Promise<{ sms?: boolean; email?: boolean }> {
   const out: { sms?: boolean; email?: boolean } = {};
   const from = (await issuer(db, inv)).name, link = `${LINK_BASE}/${inv.shortCode}`, bal = balanceOf(inv);
@@ -137,6 +160,7 @@ function readForm(d: Rec, vatRegistered: boolean): Rec {
   if (phone && !/^\+\d{8,15}$/.test(phone)) bad("Landlord phone is not valid.");
   if (email && !isEmail(email)) bad("Landlord email is not valid.");
   return { items, vatPct, ...totals(items, vatPct), dueDate: isDate(d.dueDate) ? d.dueDate : bad("Pick a due date."), notes: text(d.notes, 1000), payTo: text(d.payTo, 400),
+    ...(d.payBy === "rent" || d.payBy === "direct" ? { payBy: d.payBy } : {}),
     feeType: items.every((i) => i.kind === "third_party") ? "third_party" : "agency_fee",
     landlord: { name: str(String(d.landlord?.name ?? ""), "landlord name", 120), phone, email, kraPin: text(d.landlord?.kraPin, 20) } };
 }
@@ -195,10 +219,19 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
       const list = s.docs.map((x) => x.data()).filter((x) => mine(x) && (!d.officeId || x.officeId === d.officeId)).map((x) => ({ ...x, landlordName: x.landlord.name }) as unknown as Inv);
       const cs = await db.collection("pmsLandlordLedger").where("rootId", "==", a.rootId).limit(5000).get();
       const cuts = cs.docs.flatMap((x) => { const r = x.data(); return ((r.applied ?? []) as Rec[]).map((p) => ({ label: String(p.label), amountMinor: Number(p.amountMinor) || 0, vatMinor: p.vatMinor, date: String(r.createdAt ?? "").slice(0, 10), ref: String(r.reference ?? "") })); });
-      return ledger(list, month, a.root.internal === true ? "SAMUHIA" : "Us", cuts);
+      const av = await db.collection(ADV).where("rootId", "==", a.rootId).limit(1000).get();
+      const byProp = new Map(s.docs.map((x) => [String(x.data().propertyId), x.data()]));
+      const advances = av.docs.flatMap((x) => {
+        const p = String(x.data().propertyId), i = byProp.get(p);
+        if (a.role !== "owner" && (!i || !mine(i))) return [];
+        if (d.officeId && i?.officeId !== d.officeId) return [];
+        return ((x.data().entries ?? []) as Rec[]).map((e) => ({ property: String(i?.propertyName ?? p), from: String(i?.landlord.name ?? "Landlord"), date: String(e.at ?? "").slice(0, 10), amountMinor: Number(e.amountMinor) || 0, ref: String(e.ref ?? "") }));
+      });
+      return ledger(list, month, a.root.internal === true ? "SAMUHIA" : "Us", cuts, advances);
     }
     if (op === "save") {
       const form = readForm(d, a.root.vatRegistered === true);
+      if (form.payBy === "rent") await needAgreement(db, { rootId: a.rootId, propertyId: d.id ? (await load()).propertyId : (await property(d.propertyId)).pid });
       if (!d.id) {
         const { pid, p, officeId } = await property(d.propertyId); const id = randomUUID();
         await db.doc(`${INV}/${id}`).set({ id, rootId: a.rootId, officeId, propertyId: pid, propertyName: String(p.name || "Property").slice(0, 120), ...form,
@@ -216,6 +249,7 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
         return { deds: capQueued(deds, inv.deductionIds, 0), inv: { ...form, version: inv.version + 1,
           history: [...inv.history.slice(-9), { version: inv.version, items: inv.items, totalMinor: inv.totalMinor, at: nowIso(), by: actorRef(a) }] } };
       }, changed);
+      await syncQueue(db, old.id);
       if (changed) { await publish(db, old.id, true, a); await audit(old, "Edited"); }
       return done(old.id);
     }
@@ -235,12 +269,14 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
     const inv = await load();
     if (op === "issue") {
       if (inv.status !== "draft") stop("Already issued.");
+      if (inv.payBy === "rent") await needAgreement(db, inv);
       await db.runTransaction(async (t) => {
         const ref = db.doc(`${INV}/${inv.id}`), cref = db.doc(`pmsInvoiceCounters/${a.rootId}`);
         if ((await t.get(ref)).data()?.status !== "draft") stop("Already issued.");
         const n = (Number((await t.get(cref)).data()?.n) || 0) + 1;
         t.set(cref, { n }); t.update(ref, { number: `INV-${today().slice(0, 4)}-${String(n).padStart(5, "0")}`, status: "issued", issuedOn: today(), updatedAt: nowIso() });
       });
+      await syncQueue(db, inv.id);
       const { inv: fresh } = await publish(db, inv.id, true, a); await audit(fresh, "Issued"); return done(inv.id);
     }
     if (inv.status !== "issued") stop(inv.status === "draft" ? "Issue the invoice first." : "This invoice is void.");
@@ -281,20 +317,11 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
       }, false);
     } else if (op === "reversePayout") {
       await mutate(db, inv.id, (i) => ({ inv: { payouts: ((i.payouts ?? []) as Payout[]).map((x) => (x.id === d.payoutId && !x.reversed ? { ...x, reversed: `${nowIso()} ${a.uid}` } : x)) } }), false);
-    } else if (op === "queueRent") {
-      if ((await recRef(db, inv).get()).data()?.status !== "active") stop("This property has no active landlord agreement to deduct under.");
-      await mutate(db, inv.id, (i, deds) => {
-        if (queuedMinor(deds, i.deductionIds) > 0) stop("Already queued for deduction from rent.");
-        const bal = balanceOf(i); if (bal <= 0) stop("Nothing left to pay.");
-        const third = thirdOf(i as any), own = i.totalMinor - third, paid = i.totalMinor - bal, t = Math.max(0, third - paid);
-        const mk = (amt: number, flag: "agency_fee" | "third_party", label: string, vat: number): Ded & { vatRate: number } =>
-          ({ id: `inv${randomUUID().slice(0, 10)}`, label, flag, vatRate: vat, totalMinor: amt, remainingMinor: amt, createdAt: nowIso(), status: "open" });
-        const add = [...(t > 0 ? [mk(t, "third_party", `Invoice ${i.number} (third party)`, 0)] : []),
-          ...(bal - t > 0 ? [mk(bal - t, "agency_fee", `Invoice ${i.number}`, own > 0 ? i.vatMinor / own : 0)] : [])];
-        return { deds: [...deds, ...add], inv: { deductionIds: [...i.deductionIds, ...add.map((x) => x.id)] } };
-      }, false);
-    } else if (op === "unqueueRent") {
-      await mutate(db, inv.id, (i, deds) => ({ deds: capQueued(deds, i.deductionIds, 0) }), true);
+    } else if (op === "queueRent" || op === "unqueueRent") {
+      if (op === "queueRent") await needAgreement(db, inv);
+      const payBy = op === "queueRent" ? "rent" : "direct";
+      // Dropping a queue is refused while a rent payment covering it is in progress.
+      await mutate(db, inv.id, () => ({ inv: { payBy } }), op === "unqueueRent");
     } else if (op === "void") {
       const reason = str(String(d.reason ?? ""), "reason", 200);
       await mutate(db, inv.id, (i, deds) => {
@@ -303,6 +330,7 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
         return { deds: capQueued(deds, i.deductionIds, 0), inv: { status: "void", voidReason: reason } };
       }, true);
     } else bad("Unknown op.");
+    await syncQueue(db, inv.id);
     const { inv: fresh } = await publish(db, inv.id); await audit(fresh, op);
     const rec = (await recRef(db, fresh).get()).data();
     return { invoice: { ...view(fresh), queuedMinor: queuedMinor(rec?.deductions ?? [], fresh.deductionIds) } };

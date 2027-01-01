@@ -49,6 +49,7 @@ export interface Snapshot {
   tenants: TenantRow[];
   trend: { month: string; billed: N; collected: N; pending: N; netPayable: N }[];
   /** Agency-managed properties: latest rent / deduction / payout notices (agency landlord management). */
+  invoices?: { number: string; date: string; dueDate: string; total: number; paid: number; balance: number; payBy: "rent" | "direct"; link: string | null; items: { label: string; qty: number; unit: number }[] }[];
   notices?: { kind: string; title: string; body: string; createdAt: string }[];
 }
 

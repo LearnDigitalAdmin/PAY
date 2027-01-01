@@ -379,6 +379,24 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
       }
       await ref.update({ deductions: (r.deductions || []).map((z: Deduction) => (z.id === d.id && z.status === "open" ? { ...z, status: "cancelled" } : z)), updatedAt: at }); return { ok: true };
     }
+    if (op === "balance" || op === "remit") {
+      const { r } = await load(d.propertyId);
+      const s = await db.collection(LEDGER).where("key", "==", r.key).limit(2000).get();
+      const sum = (st: string) => s.docs.filter((x) => x.data().status === st).reduce((t, x) => t + (Number(x.data().landlordMinor) || 0), 0);
+      if (op === "balance") return { heldMinor: sum("agency_held"), paidMinor: sum("paid") };
+      requireRole(a, ...MANAGE);
+      const ref = str(String(d.ref ?? ""), "payment reference", 60), id = `MAN_${r.key}_${Date.now()}`;
+      const amount = await db.runTransaction(async (t) => {
+        const q = await t.get(db.collection(LEDGER).where("key", "==", r.key).where("status", "==", "agency_held").limit(400));
+        const total = q.docs.reduce((n, x) => n + (Number(x.data().landlordMinor) || 0), 0);
+        // The amount the person saw: rent that arrived since then must not be marked paid with it.
+        if (!total || total !== Number(d.amountMinor)) throw new HttpsError("failed-precondition", "The balance changed. Reload and try again.");
+        q.docs.forEach((x) => t.update(x.ref, { status: "paid", payoutRef: id }));
+        t.set(db.collection(PAYOUTS).doc(id), { ref: id, externalRef: ref, key: r.key, rootId: a.rootId, propertyId: r.propertyId, amountMinor: total, count: q.size, why: "manual", status: "success", by: a.uid, createdAt: nowIso() });
+        return total;
+      });
+      return { paidMinor: amount };
+    }
     if (op === "payout") { const { r } = await load(d.propertyId); if (r.mode !== "legacy") throw new HttpsError("failed-precondition", "Direct-pay properties settle automatically."); return { result: await payoutOwed(db, r, "manual") ?? { paidMinor: 0, count: 0 } }; }
     if (op === "owed") { const { r } = await load(d.propertyId); const s = await db.collection(LEDGER).where("key", "==", r.key).where("status", "==", "owed").limit(400).get(); return { owedMinor: s.docs.reduce((t, x) => t + (Number(x.data().landlordMinor) || 0), 0), count: s.size }; }
     throw new HttpsError("invalid-argument", "Unknown op.");

@@ -55,7 +55,8 @@ export interface TrailRow { date: string; invoice: string; property: string; fro
 /** A slice of one rent payment taken for an invoice, from the landlord ledger. */
 export interface RentCut { label: string; amountMinor: number; vatMinor?: number; date: string; ref: string }
 /** One month of the money trail. Rent deductions are listed but kept out of income: the landlord statement already counts them. */
-export function ledger(invoices: Inv[], month: string, us: string, cuts: RentCut[] = []) {
+export interface Advance { property: string; from: string; date: string; amountMinor: number; ref: string }
+export function ledger(invoices: Inv[], month: string, us: string, cuts: RentCut[] = [], advances: Advance[] = []) {
   const rows: TrailRow[] = [];
   let outputVatMinor = 0, owedToPayeesMinor = 0, recoverableMinor = 0;
   for (const i of invoices) {
@@ -87,6 +88,7 @@ export function ledger(invoices: Inv[], month: string, us: string, cuts: RentCut
     if (i.issuedOn.startsWith(month)) outputVatMinor += ownVat;
   }
   const add = (f: (r: TrailRow) => number) => rows.reduce((s, r) => s + f(r), 0);
+  for (const a of advances) if (a.date.startsWith(month)) rows.push({ date: a.date, invoice: "-", property: a.property, from: a.from, to: us, method: "advance_received", ref: a.ref, amountMinor: a.amountMinor, thirdMinor: 0, ownNetMinor: 0, vatMinor: 0, costMinor: 0, inputVatMinor: 0, etimsRef: "" });
   const incomeMinor = add((r) => (r.method === "rent_deduction" ? 0 : r.ownNetMinor)), costMinor = add((r) => r.costMinor), inputVatMinor = add((r) => r.inputVatMinor);
   return { rows: rows.sort((a, b) => a.date.localeCompare(b.date)), incomeMinor, costMinor, profitMinor: incomeMinor - costMinor, outputVatMinor, inputVatMinor, netVatMinor: outputVatMinor - inputVatMinor, owedToPayeesMinor, recoverableMinor };
 }

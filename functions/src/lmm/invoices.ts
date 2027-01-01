@@ -1,5 +1,6 @@
 // Reading a tenant's open invoices and crediting a settled amount to them, oldest first. Same fields and the same exactly-once guard
 // (`paystackRefs`) as the rest of PAY, so PMS and the reminder jobs keep working unchanged: a part-payment leaves status "partial".
+import { applyHeldRent } from "../landlordMgmt/held";
 import * as admin from "firebase-admin";
 
 const db = () => admin.firestore();
@@ -63,6 +64,8 @@ export async function applyAllocation(agentId: string, tenantId: string, tenantN
   for (const line of a.lines) {
     const res = await creditInvoice(agentId, line.invoiceId, `${settlementId}:${line.invoiceId}`, line.minor);
     if (!res || res.appliedMinor <= 0) continue;
+    await applyHeldRent(db(), { rootId: agentId, invoiceId: line.invoiceId, reference: `${settlementId}:${line.invoiceId}`, amountMinor: res.appliedMinor })
+      .catch((e) => console.error("lmm landlord deductions", settlementId, (e as Error).message));
     // the tenant's payment history (same place the normal rent flow writes it)
     await db().collection("payments").doc(String(tenantId)).collection("billingMonths").doc(line.billingMonth || "unknown").set({
       payments: admin.firestore.FieldValue.arrayUnion({
