@@ -48,14 +48,16 @@ export async function composeHtml(html: string, doc: SignDoc): Promise<Buffer> {
   let out = html;
   for (const [role, party] of Object.entries(doc.parties)) {
     const s = party?.signed; if (!s) continue;
-    out = out.replace(`<!--sig:${role}-->`, () => `<span style="position:relative;display:inline-block">${img(s.png, "height:44px;max-width:170px")}${s.stamp ? img(s.stamp, "position:absolute;left:110px;top:-30px;height:100px;opacity:.85") : ""}</span>`)
-      .replace(new RegExp(`<!--id:${role}-->[^<]*`), () => esc(s.idNo))
+    out = out.replace(`<!--sig:${role}-->`, () => `<span style="position:relative;display:inline-block;min-width:170px;height:44px">${s.png ? img(s.png, "height:44px;max-width:170px") : ""}${s.stamp ? img(s.stamp, "position:absolute;left:110px;top:-30px;height:100px;opacity:.85") : ""}</span>`)
+      .replace(new RegExp(`<!--id:${role}-->[^<]*`), (blank) => (s.idNo ? esc(s.idNo) : blank))
       .replace(new RegExp(`<!--date:${role}-->[^<]*`), () => kenyaDate(s.at));
   }
   return withPage(async (page) => {
     await page.setJavaScriptEnabled(false);
     await page.setContent(out, { waitUntil: "load", timeout: 30_000 });
-    return Buffer.from(await page.pdf({ format: "A4", printBackground: true, margin: { top: "16mm", bottom: "18mm", left: "15mm", right: "15mm" } }));
+    const footer = doc.footer ? { displayHeaderFooter: true, headerTemplate: "<span></span>", footerTemplate: doc.footer } : {};
+    const side = doc.footer ? "16mm" : "15mm";
+    return Buffer.from(await page.pdf({ format: "A4", printBackground: true, ...footer, margin: { top: "16mm", bottom: doc.footer ? "20mm" : "18mm", left: side, right: side } }));
   });
 }
 
@@ -71,17 +73,18 @@ export async function composePdf(original: Buffer, doc: SignDoc): Promise<Buffer
   const slots = readSlots(pdf.getKeywords());
   for (const slot of slots) {
     const s = doc.parties[slot.p]?.signed; const page = pdf.getPages()[slot.page]; if (!s || !page) continue;
+    if (s.stamp) {
+      const st = await pdf.embedPng(Buffer.from(s.stamp, "base64")); const z = 82 / Math.max(st.width, st.height);
+      page.drawImage(st, { x: slot.x + slot.w - st.width * z, y: slot.y - 8, width: st.width * z, height: st.height * z, opacity: 0.85 });
+    }
+    if (!s.png) continue;
     const sig = await pdf.embedPng(Buffer.from(s.png, "base64"));
     const k = Math.min(32 / sig.height, (slot.w * 0.6) / sig.width);
     page.drawImage(sig, { x: slot.x + 4, y: slot.y + 1, width: sig.width * k, height: sig.height * k });
     // cover the blank "Date: ____" line, then print who signed
     page.drawRectangle({ x: slot.x, y: slot.y - 45, width: slot.w, height: 14, color: rgb(1, 1, 1) });
-    const line = `Signed ${kenyaDate(s.at)} by ${s.name}, ID ${s.idNo}`.replace(/[^\x20-\x7e]/g, "?");
+    const line = `Signed ${kenyaDate(s.at)} by ${s.name}${s.idNo ? `, ID ${s.idNo}` : ""}`.replace(/[^\x20-\x7e]/g, "?");
     page.drawText(line, { x: slot.x, y: slot.y - 40, size: Math.min(8, (slot.w / font.widthOfTextAtSize(line, 8)) * 8), font });
-    if (s.stamp) {
-      const st = await pdf.embedPng(Buffer.from(s.stamp, "base64")); const z = 82 / Math.max(st.width, st.height);
-      page.drawImage(st, { x: slot.x + slot.w - st.width * z, y: slot.y - 8, width: st.width * z, height: st.height * z, opacity: 0.85 });
-    }
   }
   return Buffer.from(await pdf.save());
 }

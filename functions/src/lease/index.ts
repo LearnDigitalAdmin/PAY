@@ -7,6 +7,7 @@
 // Collections (top level, admin-only; no client rules needed): pmsLeases, pmsLeaseRequests, leaseLinks.
 import { docFileName, dispositionName } from "./fileName";
 import { docId, orgKey, partyLink, registerSignDoc, setupLink } from "../signing/store";
+import { autoSign } from "../signing/auto";
 import { staffSigner } from "../signing/staff";
 import * as admin from "firebase-admin";
 import { randomInt } from "crypto";
@@ -168,6 +169,7 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
       await ref.update({ signing: {} });
       await registerSignDoc({ id: docId("lease", l.id), kind: "lease", refId: l.id, rootId: a.rootId, officeId: l.officeId, title: `the tenancy agreement for ${l.unitNumber}`, linkCode: code, path,
         parties: { tenant: { name: l.tenantName, phone: l.tenantPhone }, agency: { name: l.landlordName, phone: "" } } });
+      await autoSign(docId("lease", l.id), a);
       const signUrl = await partyLink(docId("lease", l.id), "tenant");
       const both = signUrl ? `${link} . Sign it here: ${signUrl}` : link;
       const sms = first_

@@ -9,12 +9,13 @@ import axios from "axios";
 import { randomInt, randomUUID } from "crypto";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import { docId, partyLink, registerSignDoc, saveHtml } from "../signing/store";
+import { autoSign } from "../signing/auto";
 import { staffSigner } from "../signing/staff";
 import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { REGION, normalizeKePhone, plotDb } from "../mychama/config";
 import { JOB_QUEUE } from "../scheduler/jobOptions";
 import { BUNDLE_SECRETS } from "../secretsBundle";
-import { actorRef, forbidden, requireRole, resolveActor, str } from "../pmsMultiUser/authz";
+import { actorRef, forbidden, requireRole, resolveActor, str, type Actor } from "../pmsMultiUser/authz";
 import { auditEntry } from "../pmsMultiUser/audit";
 import { nowIso, refundTokens, reserveTokens, sendSms } from "../pmsMultiUser/notify";
 import { HO_OFFICE_ID } from "../pmsMultiUser/types";
@@ -123,7 +124,7 @@ async function sendAgreement(db: admin.firestore.Firestore, rec: Rec, link: stri
 }
 
 // ---- agreement ------------------------------------------------------------------------------------------------------------
-async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<{ link: string; code: string; bytes: Buffer }> {
+async function buildAgreement(db: admin.firestore.Firestore, rec: Rec, a: Actor): Promise<{ link: string; code: string; bytes: Buffer; signed: boolean }> {
   const root = (await db.doc(`users/${rec.rootId}`).get()).data() ?? {};
   const internal = root.internal === true;
   const agencyName = String(root.businessName || root.companyName || root.name || "The Agency");
@@ -149,9 +150,10 @@ async function buildAgreement(db: admin.firestore.Firestore, rec: Rec): Promise<
   await db.doc(`${LINKS}/${code}`).update({ filename, kind: "landlordAgreement", signedPath: null, signedState: null }).catch(() => undefined);
   const htmlPath = path.replace(/\.pdf$/, ".html");
   await saveHtml(htmlPath, html);   // frozen text: signatures are later filled into its markers
-  await registerSignDoc({ id: docId("landlord", rec.key), kind: "landlord", refId: rec.key, rootId: rec.rootId, officeId: rec.officeId, title: `the management agreement for ${rec.propertyName}`, linkCode: code, path, htmlPath,
+  await registerSignDoc({ id: docId("landlord", rec.key), kind: "landlord", refId: rec.key, rootId: rec.rootId, officeId: rec.officeId, title: `the management agreement for ${rec.propertyName}`, linkCode: code, path, htmlPath, footer: FOOTER_HTML,
     parties: { landlord: { name: rec.landlord.name, phone: rec.landlord.phone || "" }, agency: { name: agencyName, phone: "" } } });
-  return { link: `${LINK_BASE}/${code}`, code, bytes };
+  const ours = await autoSign(docId("landlord", rec.key), a);
+  return { link: `${LINK_BASE}/${code}`, code, bytes: ours.bytes ?? bytes, signed: ours.signed };
 }
 const view = (r: Rec): Rec => { const { payout, ...rest } = r; return { ...rest, payout: { ...payout, accountNumber: maskAcct(payout?.accountNumber || "") }, link: r.shortCode ? `${LINK_BASE}/${r.shortCode}` : null }; };
 
@@ -344,8 +346,8 @@ export const pmsLandlord = onCall({ region: REGION, memory: "2GiB", timeoutSecon
         deductions: [...deductions, ...(Array.isArray(d.deductions) ? d.deductions : []).slice(0, 20).map((z: Rec, i: number): Deduction => { const m = Math.round(num(z.amount, 1, 1e8, 0) * 100); return { id: `d${Date.now().toString(36)}${i}`, label: str(String(z.label ?? "Deduction"), "label", 100), flag: z.flag === "agency_fee" ? "agency_fee" : "third_party", totalMinor: m, remainingMinor: m, createdAt: at, status: "open" }; }).filter((z: Deduction) => z.totalMinor > 0)],
         version: (old?.version ?? 0) + 1, agreementRef: old?.agreementRef ?? `LMA-${propertyId}-${at.slice(2, 10).replace(/-/g, "")}`, shortCode: old?.shortCode ?? null, createdBy: old?.createdBy ?? actorRef(a), createdAt: old?.createdAt ?? at, updatedAt: at,
       };
-      const { link, code, bytes } = await buildAgreement(db, rec); rec.shortCode = code; rec.agreementIssuedAt = at;
-      rec.signing = {};
+      const { link, code, bytes, signed } = await buildAgreement(db, rec, a); rec.shortCode = code; rec.agreementIssuedAt = at;
+      rec.signing = signed ? { agency: at } : {};
       await ref.set(rec);
       const au = auditEntry(db, a.rootId, { actor: actorRef(a), officeId, action: "landlord.save", entity: { kind: "landlord", id: key } as any, summary: `Landlord agreement v${rec.version} for ${rec.propertyName}` } as any); await db.batch().set(au.ref, au.data).commit();
       const agency = String(root.businessName || root.name || "Your agent");

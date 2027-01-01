@@ -16,6 +16,7 @@ import { HO_OFFICE_ID } from "../pmsMultiUser/types";
 import { emailHtml, isEmail, sendEmail } from "../email/brevo";
 import { docId, orgKey, partyLink, registerSignDoc, saveHtml, setupLink, SIGN_DOCS, type SignDoc } from "../signing/store";
 import { staffSigner } from "../signing/staff";
+import { autoSign } from "../signing/auto";
 import { composeHtml } from "../signing/render";
 import { docFileName } from "../lease/fileName";
 import { capQueued, emailAllowed, manualMinor, queuedMinor, stateOf, takenMinor, totals, type Ded, type Item, type Payment } from "./calc";
@@ -60,7 +61,7 @@ async function linkCode(db: Db, i: Rec): Promise<string> {
   throw new HttpsError("internal", "Could not allocate a link.");
 }
 /** Writes the current PDF. newVersion = the billed content changed, so earlier signatures no longer apply. */
-async function publish(db: Db, id: string, newVersion = false): Promise<{ inv: Rec; bytes: Buffer }> {
+async function publish(db: Db, id: string, newVersion = false, signAs?: Actor): Promise<{ inv: Rec; bytes: Buffer }> {
   const inv = (await db.doc(`${INV}/${id}`).get()).data() as Rec;
   inv.shortCode = await linkCode(db, inv);
   const path = `landlordInvoices/${inv.rootId}/${id}.pdf`, htmlPath = path.replace(/pdf$/, "html"), link = `${LINK_BASE}/${inv.shortCode}`;
@@ -72,11 +73,13 @@ async function publish(db: Db, id: string, newVersion = false): Promise<{ inv: R
     await registerSignDoc({ id: docId("invoice", id), kind: "invoice", refId: id, rootId: inv.rootId, officeId: inv.officeId, title: `invoice ${inv.number}`, linkCode: inv.shortCode, path, htmlPath,
       parties: { landlord: { name: inv.landlord.name, phone: inv.landlord.phone }, agency: { name: agency, phone: "" } } });
     sd = (await sref.get()).data() as SignDoc;
-    await db.doc(`${INV}/${id}`).update({ signing: {} });
+    await db.doc(`${INV}/${id}`).update({ signing: {} }); inv.signing = {};
   }
+  if (signAs && (await autoSign(docId("invoice", id), signAs, false)).signed) inv.signing = { ...inv.signing, agency: nowIso() };
+  sd = (await sref.get()).data() as SignDoc;
   const bytes = await toPdf(html, sd);
   await admin.storage().bucket().file(path).save(bytes, { contentType: "application/pdf", resumable: false });
-  const signed = Object.values(sd.parties).filter((p) => p?.signed).length;
+  const signed = Object.values(sd.parties).filter((p) => p?.signed?.png).length;
   await db.doc(`${LINKS}/${inv.shortCode}`).set({ path, signedPath: signed ? path : null, signedState: signed ? (signed > 1 ? "SIGNED" : "PARTLY-SIGNED") : null,
     filename: docFileName((await issuer(db, inv)).name, "Invoice", inv.propertyName, inv.number) }, { merge: true });
   return { inv, bytes };
@@ -193,7 +196,7 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
         return { deds: capQueued(deds, inv.deductionIds, 0), inv: { ...form, version: inv.version + 1,
           history: [...inv.history.slice(-9), { version: inv.version, items: inv.items, totalMinor: inv.totalMinor, at: nowIso(), by: actorRef(a) }] } };
       }, changed);
-      if (changed) { await publish(db, old.id, true); await audit(old, "Edited"); }
+      if (changed) { await publish(db, old.id, true, a); await audit(old, "Edited"); }
       return done(old.id);
     }
     if (op === "advance") {
@@ -218,13 +221,13 @@ export const pmsInvoice = onCall({ region: REGION, memory: "2GiB", timeoutSecond
         const n = (Number((await t.get(cref)).data()?.n) || 0) + 1;
         t.set(cref, { n }); t.update(ref, { number: `INV-${today().slice(0, 4)}-${String(n).padStart(5, "0")}`, status: "issued", issuedOn: today(), updatedAt: nowIso() });
       });
-      const { inv: fresh } = await publish(db, inv.id, true); await audit(fresh, "Issued"); return done(inv.id);
+      const { inv: fresh } = await publish(db, inv.id, true, a); await audit(fresh, "Issued"); return done(inv.id);
     }
     if (inv.status !== "issued") stop(inv.status === "draft" ? "Issue the invoice first." : "This invoice is void.");
     if (op === "send") {
       const channels: string[] = Array.isArray(d.channels) ? d.channels.map(String) : [];
       if (channels.includes("email") && !mayEmail) throw new HttpsError("permission-denied", "Email is available on Enterprise and Custom plans.");
-      const { inv: fresh, bytes } = await publish(db, inv.id);
+      const { inv: fresh, bytes } = await publish(db, inv.id, false, a);
       const sent = await deliver(db, fresh, bytes, channels, mayEmail); await audit(fresh, "Sent");
       return { sent };
     }

@@ -77,12 +77,14 @@ async function sign(t: Tok, x: any, meta: { ip: string; ua: string; phone: strin
   const doc = await db.runTransaction(async (tx) => {
     const d = (await tx.get(ref)).data() as SignDoc;
     if (d.version !== t.version) fail("failed-precondition", "This document was changed.");
-    if (d.parties[role]!.signed) fail("failed-precondition", "This has already been signed.");
-    d.parties[role]!.signed = { name, idNo, png, ...(stamp ? { stamp } : {}), at: new Date().toISOString(), ...meta };
+    const prior = d.parties[role]!.signed;   // a stamp applied on issue, without a signature, can still be signed
+    if (prior?.png) fail("failed-precondition", "This has already been signed.");
+    const kept = stamp ?? prior?.stamp;
+    d.parties[role]!.signed = { name, idNo, png, ...(kept ? { stamp: kept } : {}), at: new Date().toISOString(), ...meta };
     tx.update(ref, { [`parties.${role}.signed`]: d.parties[role]!.signed });
     return d;
   });
-  const count = Object.values(doc.parties).filter((p) => p?.signed).length;
+  const count = Object.values(doc.parties).filter((p) => p?.signed?.png).length;
   const pdf = original ? await composePdf(original, doc) : await composeHtml((await bucket.file(doc.htmlPath!).download())[0].toString(), doc);
   const signedPath = doc.path.replace(/\.pdf$/, `.signed-${doc.version}-${count}.pdf`);
   await bucket.file(signedPath).save(pdf, { contentType: "application/pdf", resumable: false });
@@ -132,7 +134,7 @@ export const signApi = onCall({ region: REGION, cors: true, memory: "2GiB", time
     const o = t.signer ? org(t, d) : null;
     const [profile, stamp] = o ? await Promise.all([profileRef(o, t.signer!.uid).get(), db.doc(`${STAMPS}/${o}`).get()]) : [null, null];
     const pdfLink = d ? `${process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l"}/${d.linkCode}?dl=0` : null;
-    return { session, type: t.type, pdfLink, name: t.signer?.name ?? d?.parties[t.role!]?.name ?? "", signed: !!d?.parties[t.role!]?.signed,
+    return { session, type: t.type, pdfLink, name: t.signer?.name ?? d?.parties[t.role!]?.name ?? "", signed: !!d?.parties[t.role!]?.signed?.png,
       savedSignature: profile?.data()?.png ?? null, stamp: stamp?.data() ? { png: stamp.data()!.png, spec: stamp.data()!.spec, applyUid: stamp.data()!.applyUid === t.signer?.uid } : null,
       canStamp: !!t.signer?.canStamp, canEditStamp: !!t.canEditStamp, isSchool: !!t.org?.startsWith("school:") };
   }
