@@ -12,7 +12,7 @@ export type Role = "tenant" | "landlord" | "agency";
 export interface Signed { name: string; idNo: string; at: string; png: string; stamp?: string; ip: string; ua: string; phone: string }
 export interface Signer { uid: string; name: string; phone: string; canStamp: boolean }
 export interface SignDoc {
-  id: string; kind: "lease" | "landlord"; refId: string; rootId: string; officeId: string; title: string; version: string;
+  id: string; kind: "lease" | "landlord" | "invoice"; refId: string; rootId: string; officeId: string; title: string; version: string;
   linkCode: string; path: string; htmlPath?: string;
   parties: Partial<Record<Role, { name: string; phone: string; signed?: Signed }>>;
   signedPath?: string; signedCount?: number; sha256?: string;

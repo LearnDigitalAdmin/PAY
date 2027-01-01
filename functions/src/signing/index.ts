@@ -30,6 +30,7 @@ async function loadDoc(t: Tok): Promise<SignDoc> {
     const l = (await plotDb().doc(`pmsLeases/${d!.refId}`).get()).data();
     if (!l || l.pdfStale || ["terminated", "renewed"].includes(l.status)) fail("failed-precondition", "This lease is being changed or has ended.");
   }
+  if (d!.kind === "invoice" && (await plotDb().doc(`pmsLandlordInvoices/${d!.refId}`).get()).data()?.status !== "issued") fail("failed-precondition", "This invoice was cancelled.");
   return d!;
 }
 const phoneFor = async (t: Tok): Promise<string> => t.signer?.phone || (await loadDoc(t)).parties[t.role!]?.phone || fail("failed-precondition", "No phone number on record.");
@@ -92,7 +93,7 @@ async function sign(t: Tok, x: any, meta: { ip: string; ua: string; phone: strin
     tx.update(ref, { signedPath, signedCount: count, sha256: hashOf(pdf) });
     tx.set(db.doc(`leaseLinks/${d.linkCode}`), { signedPath, signedState: state }, { merge: true });
   });
-  const target = doc.kind === "lease" ? db.doc(`pmsLeases/${doc.refId}`) : db.doc(`pmsLandlords/${doc.refId}`);
+  const target = db.doc(`${{ lease: "pmsLeases", landlord: "pmsLandlords", invoice: "pmsLandlordInvoices" }[doc.kind]}/${doc.refId}`);
   await target.update({ [`signing.${role}`]: new Date().toISOString() }).catch((e) => console.error("sign flag", (e as Error).message));
   await event({ action: "signed", docId: doc.id, version: doc.version, role, name, stamped: !!stamp, sha256: hashOf(pdf), ...meta });
   const link = `${process.env.LEASE_LINK_BASE || "https://pay.samuhia.co.ke/l"}/${doc.linkCode}`;
