@@ -158,6 +158,13 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
       }
       if (!code) throw new HttpsError("internal", "Could not allocate a link.");
       db.doc(`${LINKS}/${code}`).update({ filename: docFileName("Tenancy-Agreement", l.tenantName, l.unitNumber, `LSE-${String(l.id).slice(0, 6).toUpperCase()}`) }).catch(() => undefined);
+      // Same tenant, same unit: links of earlier leases now serve this one (unless a newer lease is already issued).
+      const others = (await col(db, LEASES).where("rootId", "==", a.rootId).where("tenantId", "==", l.tenantId).limit(100).get()).docs
+        .map((s) => s.data()).filter((o) => o.id !== l.id && o.shortCode && o.shortCode !== code && o.propertyId === l.propertyId && o.unitNumber === l.unitNumber);
+      if (!others.some((o) => String(o.createdAt) > String(l.createdAt))) {
+        await db.doc(`${LINKS}/${code}`).set({ currentCode: null }, { merge: true });
+        for (const o of others) await db.doc(`${LINKS}/${o.shortCode}`).set({ currentCode: code }, { merge: true });
+      }
       const first_ = !l.issuedAt; const at = nowIso(); const days = daysUntil(l.endDate);
       const status = days < 0 ? "expired" : days <= REMINDER_DAYS[0] ? "expiring" : "active";
       await ref.update({ status, shortCode: code, pdfPath: path, pdfStale: false, issuedAt: l.issuedAt ?? at, reissuedAt: at, updatedAt: at });
@@ -175,7 +182,8 @@ export const pmsLease = onCall({ region: REGION, memory: "512MiB", timeoutSecond
       const sms = first_
         ? `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} is ready. Download: ${both} . Pay rent, renew or request move-out: ${PAY_URL}`
         : `Hi ${first(l.tenantName)}, your lease for ${l.unitNumber} was updated. Download: ${both} . Manage it at ${PAY_URL}`;
-      const sent = await smsTenant(db, { ...l, id: l.id }, sms);
+      // notify:false refreshes an already-issued document silently; a first issue is always sent.
+      const sent = d.notify === false && !first_ ? false : await smsTenant(db, { ...l, id: l.id }, sms);
       return { link, signLink: signUrl, smsSent: sent, status };
     }
 
@@ -290,8 +298,21 @@ export const payLease = onCall({ region: REGION, memory: "256MiB", timeoutSecond
 // ---- public PDF link: https://pay.samuhia.co.ke/l/<code> -------------------------------------------------------------------
 export const leaseLink = onRequest({ region: "us-central1", memory: "256MiB", maxInstances: 10, timeoutSeconds: 60 }, async (req, res) => {
   const m = /^\/(?:l\/)?([a-z0-9]{5,12})\/?$/.exec(req.path || ""); if (!m) { res.status(404).send("Not found"); return; }
-  const db = plotDb(); const ref = db.doc(`${LINKS}/${m[1]}`); const s = (await ref.get()).data();
+  const db = plotDb(); const ref = db.doc(`${LINKS}/${m[1]}`); let s = (await ref.get()).data();
   if (!s) { res.status(404).send("Link not found"); return; }
+  // An old lease link serves the newest lease: follow supersede pointers and (for older data) renewals.
+  const seen = new Set([m[1]]);
+  while (s.kind === "lease" && seen.size < 10) {
+    let next: string = typeof s.currentCode === "string" ? s.currentCode : "";
+    if (!next && s.leaseId) {
+      const renewedBy = (await db.doc(`${LEASES}/${s.leaseId}`).get()).data()?.renewedBy;
+      if (renewedBy) next = String((await db.doc(`${LEASES}/${renewedBy}`).get()).data()?.shortCode ?? "");
+    }
+    if (!next || seen.has(next)) break;
+    const n: admin.firestore.DocumentData | undefined = (await db.doc(`${LINKS}/${next}`).get()).data();
+    if (!n || n.rootId !== s.rootId) break;
+    seen.add(next); s = n;
+  }
   // Signed copy by default once anyone has signed; ?v=original is always the unsigned one.
   const signed = typeof s.signedPath === "string" && req.query.v !== "original";
   const file = admin.storage().bucket().file(String(signed ? s.signedPath : s.path));
